@@ -83,15 +83,23 @@ class RuleLayer(nn.Module):
     def rule_masks(self):
         return self.theta > 0
 
+    def complexity(self):
+        """Soft number of concepts per rule; penalizing it prefers short rules (Occam's razor)."""
+        return torch.sigmoid(self.theta).sum(-1).mean()
+
     @torch.no_grad()
     def predict(self, c):
         """Symbolic prediction with the extracted rules: the class whose rule has the fewest
-        missing concepts wins, ties go to the longer (more specific) rule, empty rules never fire."""
+        missing concepts wins, ties go to the longer (more specific) rule, empty rules never fire.
+
+        Returns (predictions, fired), where fired says whether the winning rule is fully satisfied.
+        """
         mask = self.rule_masks().float()
         length = mask.sum(-1)
-        score = -((1 - c) @ mask.T) * (c.shape[1] + 1) + length
+        score = -((1 - c) @ mask.T) * (c.shape[1] + 1) + length  # >= 0 iff nothing is missing
         score = score.masked_fill(length == 0, float("-inf"))
-        return self._per_class(score).max(-1).values.argmax(-1)
+        best, preds = self._per_class(score).max(-1).values.max(-1)
+        return preds, best >= 0
 
 
 class ConceptModel(nn.Module):
@@ -113,17 +121,19 @@ class ConceptModel(nn.Module):
                     rule_logits=self.rules(concepts))
 
 
-def losses(out, y):
+def losses(model, out, y, rule_sparsity=0.0):
     f = out["features"]
     return dict(
         cls=F.cross_entropy(out["logits"], y),
         sae=(out["recon"] - f).pow(2).sum() / f.pow(2).sum(),  # relative reconstruction error
-        rules=F.cross_entropy(out["rule_logits"], out["logits"].argmax(-1).detach()),
+        rules=F.cross_entropy(out["rule_logits"], out["logits"].argmax(-1).detach())
+        + rule_sparsity * model.rules.complexity(),
     )
 
 
-def format_rules(rules, class_names=None):
-    """One Prolog-style line per non-empty rule, e.g. `laysan_albatross :- c12, c507.`"""
+def format_rules(rules, class_names=None, concept_names=None):
+    """One Prolog-style line per non-empty rule, e.g. `laysan_albatross :- c12, c507.`
+    With `concept_names`, each line gets a comment saying what its concepts are."""
     lines = []
     for r, mask in enumerate(rules.rule_masks().cpu()):
         cls = r // rules.rules_per_class
@@ -131,6 +141,9 @@ def format_rules(rules, class_names=None):
             continue
         name = class_names[cls] if class_names else f"class{cls}"
         name = "".join(ch if ch.isalnum() else "_" for ch in name.lower())
-        body = ", ".join(f"c{j}" for j in mask.nonzero().flatten().tolist())
-        lines.append(f"{name} :- {body}.")
+        concepts = mask.nonzero().flatten().tolist()
+        line = f"{name} :- {', '.join(f'c{j}' for j in concepts)}."
+        if concept_names is not None:
+            line += "  % " + "; ".join(f"c{j} = {concept_names[j]}" for j in concepts)
+        lines.append(line)
     return lines

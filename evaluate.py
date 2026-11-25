@@ -1,0 +1,140 @@
+"""Evaluation: classifier / rule metrics, and (CUB only) comparison with human attributes.
+
+CUB's attribute annotations are used only here, never for training.
+"""
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from data import CUB200, load_cub_attributes
+from model import RuleLayer, format_rules
+
+
+@torch.no_grad()
+def predict(model, loader, device):
+    """Run the model over a loader; returns per-image tensors (on CPU) in loader order."""
+    model.eval()
+    keys = ["logits", "z", "concepts", "features", "recon"]
+    out = {key: [] for key in keys + ["labels", "rule_preds", "rule_fired"]}
+    for x, y in loader:
+        o = model(x.to(device, non_blocking=True))
+        for key in keys:
+            out[key].append(o[key].cpu())
+        rule_preds, fired = model.rules.predict(o["concepts"])
+        out["rule_preds"].append(rule_preds.cpu())
+        out["rule_fired"].append(fired.cpu())
+        out["labels"].append(y)
+    return {key: torch.cat(v) for key, v in out.items()}
+
+
+def rule_metrics(rule_preds, rule_fired, labels, classifier_preds, rules):
+    lengths = rules.rule_masks().sum(-1)
+    return dict(
+        rule_acc=(rule_preds == labels).float().mean().item(),
+        fidelity=(rule_preds == classifier_preds).float().mean().item(),  # rules agree with classifier
+        coverage=rule_fired.float().mean().item(),  # winning rule fully satisfied, not just closest
+        mean_rule_len=lengths[lengths > 0].float().mean().nan_to_num().item(),
+    )
+
+
+def metrics(out, rules):
+    preds = out["logits"].argmax(-1)
+    f = out["features"]
+    return dict(
+        acc=(preds == out["labels"]).float().mean().item(),
+        **rule_metrics(out["rule_preds"], out["rule_fired"], out["labels"], preds, rules),
+        sae_fvu=((out["recon"] - f).pow(2).sum() / (f - f.mean(0)).pow(2).sum()).item(),
+        dead_concepts=(out["concepts"].sum(0) == 0).sum().item(),
+    )
+
+
+def balanced_accuracy(pred, target):
+    """[N, m] binary predictions vs [N, a] binary targets -> [m, a] balanced accuracy,
+    i.e. the AUROC of a binary predictor (0.5 = unrelated, 1 = identical)."""
+    pos = target.sum(0).clamp(min=1)
+    neg = (1 - target).sum(0).clamp(min=1)
+    tpr = (pred.T @ target) / pos
+    tnr = ((1 - pred).T @ (1 - target)) / neg
+    return (tpr + tnr) / 2
+
+
+def fit_rules(concepts, targets, n_classes, rules_per_class=1, rule_sparsity=0.0,
+              steps=3000, lr=1e-2, batch_size=64, seed=0):
+    """Train a rule layer on fixed binary concepts (used for the human-attribute baseline)."""
+    torch.manual_seed(seed)
+    rules = RuleLayer(concepts.shape[1], n_classes, rules_per_class)
+    opt = torch.optim.AdamW(rules.parameters(), lr=lr, weight_decay=0.0)
+    for _ in range(steps):
+        i = torch.randint(len(concepts), (batch_size,))
+        loss = F.cross_entropy(rules(concepts[i]), targets[i]) + rule_sparsity * rules.complexity()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+    return rules
+
+
+def cub_attribute_eval(model, out_test, test_ds, device, rule_sparsity=0.0, batch_size=64, num_workers=4,
+                       threshold=0.75, min_classes=10):
+    """Compare SAE concepts and rules with CUB's human attributes.
+
+    `out_test` is `predict(model, test_loader)` for the CUB test set `test_ds`.
+
+    Attributes are denoised as in Koh et al. (2020): an attribute belongs to a class if most of the
+    class's training images have it, and only attributes that belong to >= `min_classes` classes
+    are kept (112 on CUB).
+
+    Returns (metrics, rules annotated with attribute names, rules learned on human attributes).
+    """
+    names, image_attrs = load_cub_attributes(test_ds.root)
+    train_ds = CUB200(test_ds.root, train=True, transform=test_ds.transform)  # eval transform
+    out_train = predict(model, DataLoader(train_ds, batch_size=batch_size, num_workers=num_workers), device)
+    n_classes = len(test_ds.classes)
+    train_attrs = image_attrs[torch.tensor(train_ds.ids) - 1]
+    train_y = torch.tensor(train_ds.targets)
+    class_attrs = torch.stack([train_attrs[train_y == k].mean(0) for k in range(n_classes)]) >= 0.5
+    seen = torch.bincount(train_y, minlength=n_classes) > 0  # classes with training images
+    keep = class_attrs.sum(0) >= min_classes
+    if not keep.any():
+        raise ValueError(f"No attribute belongs to >= {min_classes} classes")
+    names = [n for n, k in zip(names, keep) if k]
+    class_attrs = class_attrs[:, keep].float()
+    image_attrs = image_attrs[:, keep]
+
+    # 1. Match every SAE concept to the attribute it predicts best on the test set.
+    concepts = out_test["concepts"]
+    score = balanced_accuracy(concepts, class_attrs[out_test["labels"]])  # [n_concepts, n_attrs]
+    best, match = score.max(1)
+    alive = concepts.sum(0) > 0
+    used = model.rules.rule_masks().cpu().any(0)
+    m = dict(
+        n_attributes=len(names),
+        concepts_matched=(best[alive] >= threshold).float().mean().nan_to_num().item(),
+        rule_concepts_matched=(best[used] >= threshold).float().mean().nan_to_num().item(),
+        attributes_covered=(score[alive].max(0).values >= threshold).float().mean().nan_to_num().item()
+        if alive.any() else 0.0,
+    )
+
+    # 2. Rules, with each concept named after its best-matching attribute.
+    concept_names = [f"{names[a]} ({s:.2f})" for a, s in zip(match.tolist(), best.tolist())]
+    named_rules = format_rules(model.rules, test_ds.classes, concept_names)
+
+    # 3. Groundedness: is the attribute behind each (well-matched) rule concept typical of the class?
+    masks = model.rules.rule_masks().cpu()
+    rule_cls = torch.arange(len(masks)) // model.rules.rules_per_class
+    r, j = (masks & (best >= threshold)).nonzero(as_tuple=True)
+    prevalence = class_attrs[seen].mean(0)  # chance level: share of classes that have the attribute
+    m["rule_groundedness"] = class_attrs[rule_cls[r], match[j]].mean().nan_to_num().item()
+    m["rule_groundedness_chance"] = prevalence[match[j]].mean().nan_to_num().item()
+
+    # 4. Baseline: the same rule learner on per-image human attributes, fit to the same target
+    #    (the classifier's predictions on the training images). Class-level attributes would leak
+    #    the label, so per-image ones are used here.
+    attr_rules = fit_rules(
+        image_attrs[torch.tensor(train_ds.ids) - 1], out_train["logits"].argmax(-1),
+        n_classes, model.rules.rules_per_class, rule_sparsity,
+    )
+    preds, fired = attr_rules.predict(image_attrs[torch.tensor(test_ds.ids) - 1])
+    baseline = rule_metrics(preds, fired, out_test["labels"], out_test["logits"].argmax(-1), attr_rules)
+    m.update({f"attr_{k}": v for k, v in baseline.items()})
+    return m, named_rules, format_rules(attr_rules, test_ds.classes, names)
