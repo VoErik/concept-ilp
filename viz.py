@@ -1,85 +1,144 @@
-from typing import Optional, Sequence, Union
+"""Simple image-grid plots for inspecting data, predictions and SAE concepts.
+
+Every function returns a matplotlib `Figure`: notebooks display it automatically,
+scripts can call `fig.savefig(path)`.
+"""
+
+import math
+import textwrap
+from typing import Optional, Sequence
 
 import matplotlib.pyplot as plt
 import torch
-from PIL import ImageDraw, ImageFont
-from torchvision import transforms
-from torchvision.utils import make_grid
+from matplotlib.figure import Figure
+from torch.utils.data import Dataset
+
+from data.data import IMAGENET_MEAN, IMAGENET_STD, get_class_names
 
 
-def _annotate_tile(
-    img_chw: torch.Tensor,
-    text: str,
-    font: ImageFont.ImageFont,
+def denormalize(
+    images: torch.Tensor,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
 ) -> torch.Tensor:
-    pil_img = transforms.ToPILImage()(img_chw)
-    draw = ImageDraw.Draw(pil_img)
+    """Undo `transforms.Normalize` on a `[B, C, H, W]` batch and clamp to [0, 1]."""
+    images = images.detach().float().cpu()
+    mean_t = torch.as_tensor(mean, dtype=images.dtype).view(1, -1, 1, 1)
+    std_t = torch.as_tensor(std, dtype=images.dtype).view(1, -1, 1, 1)
+    return (images * std_t + mean_t).clamp(0.0, 1.0)
 
-    bbox = draw.textbbox((0, 0), text, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-    pad_x, pad_y = 4, 2
 
-    draw.rectangle(
-        [0, 0, text_w + 2 * pad_x, text_h + 2 * pad_y],
-        fill=(0, 0, 0),
+def show_images(
+    images: torch.Tensor,
+    titles: Optional[Sequence[str]] = None,
+    colors: Optional[Sequence[str]] = None,
+    ncols: int = 8,
+    size: float = 2.0,
+    suptitle: Optional[str] = None,
+) -> Figure:
+    """Plot a `[B, C, H, W]` batch with values in [0, 1] as a grid, one title per image."""
+    n = len(images)
+    ncols = max(1, min(ncols, n))
+    nrows = math.ceil(n / ncols)
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(ncols * size, nrows * (size + 0.4)), squeeze=False
     )
-    draw.text((pad_x, pad_y), text, fill=(255, 255, 255), font=font)
-    return transforms.ToTensor()(pil_img)
+    for i, ax in enumerate(axes.flat):
+        ax.axis("off")
+        if i >= n:
+            continue
+        ax.imshow(images[i].permute(1, 2, 0).numpy())
+        if titles is not None:
+            style = {"color": colors[i]} if colors is not None else {}
+            ax.set_title(textwrap.fill(titles[i], 20), fontsize=8, **style)
+    if suptitle is not None:
+        fig.suptitle(suptitle)
+    fig.tight_layout()
+    return fig
+
+
+def _label(idx: int, class_names: Optional[Sequence[str]]) -> str:
+    if class_names is not None and 0 <= idx < len(class_names):
+        return class_names[idx]
+    return str(idx)
 
 
 def show_batch(
     images: torch.Tensor,
-    labels: Optional[Union[torch.Tensor, Sequence[int]]] = None,
+    labels: Optional[torch.Tensor | Sequence[int]] = None,
     class_names: Optional[Sequence[str]] = None,
-    mean: Sequence[float] = (0.485, 0.456, 0.406),
-    std: Sequence[float] = (0.229, 0.224, 0.225),
-    nrow: int = 8,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
     max_items: Optional[int] = None,
-    show_index: bool = True,
-    save_path: Optional[str] = None,
-) -> None:
-    """Visualize a `[B, C, H, W]` image batch with `make_grid` and per-tile labels."""
-    imgs = images.detach().cpu()
-    if max_items is not None:
-        imgs = imgs[:max_items]
-
-    mean_t = torch.tensor(mean, dtype=imgs.dtype, device=imgs.device).view(1, -1, 1, 1)
-    std_t = torch.tensor(std, dtype=imgs.dtype, device=imgs.device).view(1, -1, 1, 1)
-    imgs = (imgs * std_t + mean_t).clamp(0.0, 1.0)
-
+    ncols: int = 8,
+) -> Figure:
+    """Plot a normalized batch as produced by a DataLoader, titled with class names."""
+    images = denormalize(images[:max_items], mean, std)
+    titles = None
     if labels is not None:
-        raw_labels = (
-            labels.detach().cpu().tolist()
-            if isinstance(labels, torch.Tensor)
-            else list(labels)
-        )
-        if max_items is not None:
-            raw_labels = raw_labels[:max_items]
+        titles = [_label(int(y), class_names) for y in list(labels)[: len(images)]]
+    return show_images(images, titles, ncols=ncols)
 
-        font = ImageFont.load_default()
-        tiles = []
-        for img_chw, idx in zip(imgs, raw_labels):
-            has_name = class_names is not None and 0 <= idx < len(class_names)
-            if has_name and show_index:
-                text = f"{idx}: {class_names[idx]}"
-            elif has_name:
-                text = str(class_names[idx])
-            else:
-                text = str(idx)
-            tiles.append(_annotate_tile(img_chw, text, font))
-        imgs = torch.stack(tiles)
 
-    grid = make_grid(imgs, nrow=nrow, padding=2)
-    grid_np = grid.permute(1, 2, 0).numpy()
+def show_samples(
+    dataset: Dataset,
+    indices: Sequence[int],
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
+    ncols: int = 8,
+) -> Figure:
+    """Plot fixed dataset items by index, so the same images show up on every run.
 
-    fig, ax = plt.subplots(figsize=(max(6.0, nrow * 1.8), max(3.0, (len(imgs) / nrow) * 2.0)))
-    ax.imshow(grid_np)
-    ax.axis("off")
+    Use a dataset with the eval transform to see what the classifier sees at test time.
+    """
+    items = [dataset[int(i)] for i in indices]
+    images = torch.stack([img for img, _ in items])
+    labels = [int(y) for _, y in items]
+    return show_batch(images, labels, get_class_names(dataset), mean, std, ncols=ncols)
 
-    fig.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
-    else:
-        plt.show()
+
+def show_predictions(
+    images: torch.Tensor,
+    targets: torch.Tensor | Sequence[int],
+    preds: torch.Tensor | Sequence[int],
+    class_names: Optional[Sequence[str]] = None,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
+    max_items: Optional[int] = None,
+    ncols: int = 8,
+) -> Figure:
+    """Plot images titled `true / pred`, green when correct and red when wrong."""
+    images = denormalize(images[:max_items], mean, std)
+    pairs = list(zip(list(targets), list(preds)))[: len(images)]
+    titles, colors = [], []
+    for t, p in pairs:
+        t, p = int(t), int(p)
+        titles.append(f"{_label(t, class_names)} / {_label(p, class_names)}")
+        colors.append("green" if t == p else "red")
+    return show_images(images, titles, colors, ncols=ncols)
+
+
+def show_concept(
+    dataset: Dataset,
+    activations: torch.Tensor,
+    latent: int,
+    k: int = 8,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
+    ncols: int = 8,
+) -> Figure:
+    """Plot the `k` dataset images that most strongly activate SAE latent `latent`.
+
+    `activations` is `[N, n_latents]`, with row `i` belonging to `dataset[i]`
+    (compute it with an unshuffled loader and the eval transform).
+    """
+    acts = activations[:, latent].detach().float().cpu()
+    top = torch.topk(acts, k=min(k, len(acts)))
+    items = [dataset[int(i)] for i in top.indices]
+    images = denormalize(torch.stack([img for img, _ in items]), mean, std)
+    class_names = get_class_names(dataset)
+    titles = [
+        f"{a:.2f} | {_label(int(y), class_names)}"
+        for a, (_, y) in zip(top.values.tolist(), items)
+    ]
+    return show_images(images, titles, ncols=ncols, suptitle=f"Concept {latent}")

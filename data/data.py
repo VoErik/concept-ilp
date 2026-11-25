@@ -5,6 +5,9 @@ from typing import Any, Callable, Dict, Optional, Tuple, Type, Union
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
 
 class UnknownDatasetException(Exception):
     pass
@@ -43,6 +46,14 @@ def build_dataset(
     spec, default_root = resolve_dataset_spec(name_or_path)
     resolved_root = Path(root) if root is not None else default_root
     return spec.dataset_cls(root=resolved_root, **dataset_kwargs)
+
+
+def get_class_names(dataset: Dataset) -> Optional[list[str]]:
+    """Return the class names of a dataset, looking through any `Subset` wrappers."""
+    while isinstance(dataset, Subset):
+        dataset = dataset.dataset
+    classes = getattr(dataset, "classes", None)
+    return list(classes) if classes is not None else None
 
 
 def _make_loader(

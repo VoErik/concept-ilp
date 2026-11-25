@@ -6,10 +6,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 
-from .data import DatasetSpec, register_dataset
-
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
+from .data import IMAGENET_MEAN, IMAGENET_STD, DatasetSpec, register_dataset
 
 
 def make_cub_train_transform(

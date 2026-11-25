@@ -4,10 +4,7 @@ from typing import Any, Callable, Optional, Tuple, Union
 from torch.utils.data import Dataset
 from torchvision import datasets, transforms
 
-from .data import DatasetSpec, register_dataset
-
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
+from .data import IMAGENET_MEAN, IMAGENET_STD, DatasetSpec, register_dataset
 
 
 def make_cifar100_train_transform(
@@ -61,6 +58,7 @@ class CIFAR100Dataset(Dataset):
             download=download,
         )
         self.targets = self._ds.targets
+        self.classes = self._ds.classes
 
     def __len__(self) -> int:
         return len(self._ds)
