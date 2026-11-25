@@ -13,7 +13,8 @@ import torch
 from matplotlib.figure import Figure
 from torch.utils.data import Dataset
 
-from data.data import IMAGENET_MEAN, IMAGENET_STD, get_class_names
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 def denormalize(
@@ -94,7 +95,7 @@ def show_samples(
     items = [dataset[int(i)] for i in indices]
     images = torch.stack([img for img, _ in items])
     labels = [int(y) for _, y in items]
-    return show_batch(images, labels, get_class_names(dataset), mean, std, ncols=ncols)
+    return show_batch(images, labels, getattr(dataset, "classes", None), mean, std, ncols=ncols)
 
 
 def show_predictions(
@@ -136,7 +137,7 @@ def show_concept(
     top = torch.topk(acts, k=min(k, len(acts)))
     items = [dataset[int(i)] for i in top.indices]
     images = denormalize(torch.stack([img for img, _ in items]), mean, std)
-    class_names = get_class_names(dataset)
+    class_names = getattr(dataset, "classes", None)
     titles = [
         f"{a:.2f} | {_label(int(y), class_names)}"
         for a, (_, y) in zip(top.values.tolist(), items)
