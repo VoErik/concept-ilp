@@ -1,13 +1,15 @@
 [project]
-name = "cbn"
+name = "concept-ilp"
 version = "0.1.0"
-description = "Add your description here"
+description = "Image classifier + sparse autoencoder concepts + rule learning"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "jupyter>=1.1.1",
     "matplotlib>=3.11.2",
     "pandas>=3.1.1",
+    "pillow",
     "timm>=1.0.31",
     "torch>=2.15.0",
+    "torchvision",
 ]
