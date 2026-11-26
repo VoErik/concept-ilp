@@ -186,18 +186,18 @@ def show_concept(dataset, out, concept, k=8, mean=IMAGENET_MEAN, std=IMAGENET_ST
 
     Args:
         dataset (Dataset): The dataset ``out`` was computed on (unshuffled, eval transform).
-        out (dict): Output of `evaluate.predict` on ``dataset``.
+        out (dict): Output of `evaluate.encode_dataset` on ``dataset``.
         concept (int): Concept index.
         k (int): Number of images.
         mean (Sequence[float]): Normalization mean.
         std (Sequence[float]): Normalization std.
         ncols (int): Images per row.
-        description (str, optional): Shown in the figure title, e.g. from `evaluate.cub_attribute_eval`.
+        description (str, optional): Shown in the figure title, e.g. from `evaluate.describe_concepts`.
 
     Returns:
         matplotlib.figure.Figure: The figure; titles show activation and class.
     """
-    top = torch.topk(out["z"][:, concept].float(), k=min(k, len(out["z"])))
+    top = torch.topk(out["strength"][:, concept].float(), k=min(k, len(out["strength"])))
     items = [dataset[int(i)] for i in top.indices]
     images = denormalize(torch.stack([img for img, _ in items]), mean, std)
     class_names = getattr(dataset, "classes", None)
@@ -206,19 +206,20 @@ def show_concept(dataset, out, concept, k=8, mean=IMAGENET_MEAN, std=IMAGENET_ST
     return show_images(images, titles, ncols=ncols, suptitle=title, maps=_maps(out, concept, top.indices))
 
 
-def show_explanation(dataset, index, out, rules, descriptions=None, mean=IMAGENET_MEAN, std=IMAGENET_STD,
+def show_explanation(dataset, index, out, rules, summary, descriptions=None, mean=IMAGENET_MEAN, std=IMAGENET_STD,
                      max_literals=7):
-    """Explain one prediction: the image, then each concept of the rule that decided it.
+    """Explain one prediction: the image, then each feature of the rule that decided it.
 
     The first panel shows the image with the classifier's and the rules' prediction (green if
-    they agree). Each further panel shows one literal of the winning rule: at patch level, a
-    heatmap of where the concept is on; the title says whether the literal is satisfied.
+    they agree). Each further panel shows one feature of the winning rule: at the patch site,
+    where its concept is on; the title says whether the feature is satisfied.
 
     Args:
         dataset (Dataset): The dataset ``out`` was computed on.
         index (int): Item to explain.
-        out (dict): Output of `evaluate.predict` on ``dataset``.
+        out (dict): Output of `evaluate.encode_dataset` on ``dataset``.
         rules (RuleLayer): The rules to explain with.
+        summary (dict): The feature variant the rules use, from `evaluate.summaries`.
         descriptions (list[str], optional): One description per concept.
         mean (Sequence[float]): Normalization mean.
         std (Sequence[float]): Normalization std.
@@ -229,9 +230,12 @@ def show_explanation(dataset, index, out, rules, descriptions=None, mean=IMAGENE
     """
     class_names = getattr(dataset, "classes", None)
     image, label = dataset[index]
-    explanation = explain_prediction(rules, out["concepts"][index])
+    explanation = explain_prediction(rules, summary["test"][index])
     clf = int(out["logits"][index].argmax())
-    literals = explanation["literals"][:max_literals]
+    # one feature per concept, the strongest, as in `model.format_rules`
+    literals = list({int(summary["concept"][f]): (f, sat) for f, sat in explanation["literals"]}.values())
+    hidden = len(literals) - max_literals
+    literals = literals[:max_literals]
     n = 1 + len(literals)
     images = denormalize(image[None], mean, std).expand(n, -1, -1, -1)
     status = "rule fires" if explanation["fired"] else "closest rule"
@@ -239,16 +243,16 @@ def show_explanation(dataset, index, out, rules, descriptions=None, mean=IMAGENE
               f"rules: {_label(explanation['pred'], class_names)} ({status})"]
     colors = ["green" if explanation["pred"] == clf else "red"]
     maps = [None] if "patch_idx" in out else None  # no overlay on the first panel
-    for concept, negated, satisfied in literals:
-        text = ("not " if negated else "") + f"c{concept} " + ("✓" if satisfied else "✗")
+    for feature, satisfied in literals:
+        concept = int(summary["concept"][feature])
+        text = f"{summary['atoms'][feature]} " + ("✓" if satisfied else "✗")
         if descriptions is not None:
             text += f" {textwrap.shorten(descriptions[concept], 70)}"
         titles.append(text)
         colors.append("green" if satisfied else "red")
         if maps is not None:
             maps.append(_maps(out, concept, [index])[0])
-    hidden = len(explanation["literals"]) - len(literals)
-    suptitle = f"Rule for {_label(explanation['pred'], class_names)}" + (f" ({hidden} more literals)" if hidden else "")
+    suptitle = f"Rule for {_label(explanation['pred'], class_names)}" + (f" ({hidden} more features)" if hidden > 0 else "")
     return show_images(images, titles, colors, ncols=n, size=2.6, suptitle=suptitle, maps=maps)
 
 

@@ -1,276 +1,136 @@
-"""Evaluation of a trained ConceptModel.
+"""Concept outputs, rule learning and evaluation for a fixed classifier.
 
-* `predict` / `predict_splits`: run the model over a dataset and keep compact per-image outputs.
-* `metrics`, `rule_metrics`, `linear_bounds`: how well the rules explain the classifier, and
-  upper bounds for what can be explained from the concepts.
-* `fit_rules`, `species_consistency`, `merge_by_firing`: tools for refitting and diagnosing rules
-  (used by ``sweep_rules.py``).
-* `cub_regions`, `cub_part_eval`: where patch-level concepts fire, using CUB's part keypoints
-  and bounding boxes.
-* `cub_attributes`, `cub_attribute_eval`: comparison with CUB's human attributes.
+* `encode_dataset`: run classifier + SAE over a dataset and keep compact per-image outputs.
+* `summaries`: turn concepts into per-image binary features for the rules.
+* `fit_rules`, `rule_metrics`, `linear_fidelity`, `shared_signatures`: learn rules and measure how
+  well they reproduce the classifier.
+* `intervention_test`, `remove_concepts`, `contribution_alignment`: do the rules reflect what the
+  classifier uses?
+* `cub_*`, `describe_concepts`: where concepts fire on CUB birds, and a human-attribute baseline.
 
-CUB's annotations (attributes, parts, boxes) are used only here, never for training.
+CUB's annotations (attributes, parts, boxes) are used only for evaluation.
 """
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 
-from data import build_dataset, load_cub_attributes, load_cub_boxes, load_cub_parts, to_crop_coords
-from model import RuleLayer, format_rules
+from data import load_cub_attributes, load_cub_boxes, load_cub_parts, to_crop_coords
+from model import RuleLayer, grid_of
 
-# Which CUB attributes describe which CUB part (matched against the attribute's name before "::").
-PART_ATTRIBUTE_WORDS = {
-    "back": ["back", "upperparts"], "beak": ["bill"], "belly": ["belly", "underparts"],
-    "breast": ["breast", "underparts"], "crown": ["crown", "head"], "forehead": ["forehead", "head"],
-    "left eye": ["eye"], "right eye": ["eye"], "left leg": ["leg"], "right leg": ["leg"],
-    "left wing": ["wing", "primary"], "right wing": ["wing", "primary"], "nape": ["nape"],
-    "tail": ["tail"], "throat": ["throat"],
-}
+STRONG_SHARES = (0.5, 0.25, 0.1)
+EXTENT_REGIONS = (1, 4, 16)
 
 
 # --------------------------------------------------------------------------------------------
-# Running the model
+# Concept outputs
 # --------------------------------------------------------------------------------------------
 
 @torch.no_grad()
-def predict(model, loader, device):
-    """Run the model over a loader and keep compact per-image outputs (on the CPU).
+def encode_dataset(classifier, sae, site, loader, device):
+    """Run the classifier and the SAE over a dataset and keep compact per-image outputs.
 
-    Region-level SAE outputs would not fit in memory for a whole dataset (images x regions x
-    concepts), so at patch level only each region's k active concepts are kept, and the SAE's
-    reconstruction error is accumulated on the fly.
+    Region-level latents would not fit in memory for a whole dataset (images x regions x
+    concepts), so at the patch site only each region's k active concepts are kept.
 
     Args:
-        model (ConceptModel): Trained model.
+        classifier (Classifier): The model being explained (eval mode).
+        sae (TopKSAE): Trained SAE for ``site``.
+        site (str): ``"image"`` or ``"patch"``.
         loader (DataLoader): Unshuffled loader; outputs follow its order.
         device (torch.device): Device to run on.
 
     Returns:
-        dict: Per-image tensors in loader order, plus summary values:
-
-        * ``logits`` ``[N, classes]``: classifier scores.
-        * ``labels`` ``[N]``: true labels.
-        * ``concepts`` ``[N, n_concepts]``: binary image-level concepts.
-        * ``z`` ``[N, n_concepts]``: image-level concept strength (patch level: max over regions).
-        * ``patch_idx`` ``[N, R, k]`` int, ``patch_val`` ``[N, R, k]`` float16 (patch level
-          only): the k active concepts of each region and their activations.
-        * ``grid`` ``(rows, cols)`` (patch level only): the region grid.
-        * ``sae_fvu`` (float): fraction of the SAE input's variance it fails to reconstruct.
+        dict: ``logits`` ``[N, classes]``; ``labels`` ``[N]``; ``concepts`` ``[N, n_concepts]``
+        binary (patch site: on in some region); ``strength`` ``[N, n_concepts]`` (patch site:
+        strongest region); patch site only: ``patch_idx`` / ``patch_val`` ``[N, R, k]`` (each
+        region's active concepts and activations) and ``grid`` ``(rows, cols)``; ``sae_fvu``
+        (share of the activations' variance the SAE fails to reconstruct).
     """
-    model.eval()
-    keys = ["logits", "labels", "concepts", "z"] + (["patch_idx", "patch_val"] if model.level == "patch" else [])
-    out = {key: [] for key in keys}
-    sse = total_sq = 0.0
-    total = count = 0
+    classifier.eval()
+    out = {key: [] for key in ["logits", "labels", "concepts", "strength", "patch_idx", "patch_val"]}
+    sse = total_sq = count = 0.0
+    total = 0
     for x, y in loader:
-        o = model(x.to(device, non_blocking=True))
-        out["logits"].append(o["logits"].cpu())
+        acts, ctx = classifier.split(x.to(device), site)
+        recon, z = sae(acts)
+        out["logits"].append(classifier.finish(acts, ctx, site).cpu())
         out["labels"].append(torch.as_tensor(y))
-        out["concepts"].append(o["concepts"].cpu())
-        out["z"].append(o["strength"].cpu())
-        if model.level == "patch":
-            val, idx = o["z"].topk(model.sae.k, dim=-1)
+        if site == "patch":
+            out["concepts"].append((z > 0).any(1).float().cpu())
+            out["strength"].append(z.max(1).values.cpu())
+            val, idx = z.topk(sae.k, dim=-1)
             out["patch_idx"].append(idx.int().cpu())
             out["patch_val"].append(val.half().cpu())
-            out["grid"] = o["grid"]
-        f = o["features"].reshape(-1, o["features"].shape[-1]).double()
-        sse += (o["recon"].reshape(f.shape).double() - f).pow(2).sum().item()
-        total_sq += f.pow(2).sum().item()
-        total = total + f.sum(0)
-        count += len(f)
-    result = {key: torch.cat(out[key]) for key in keys}
+            out["grid"] = grid_of(ctx)
+        else:
+            out["concepts"].append((z > 0).float().cpu())
+            out["strength"].append(z.cpu())
+        a = acts.reshape(-1, acts.shape[-1]).double()
+        sse += (recon.reshape(a.shape).double() - a).pow(2).sum().item()
+        total_sq += a.pow(2).sum().item()
+        total = total + a.sum(0)
+        count += len(a)
+    result = {key: torch.cat(value) for key, value in out.items() if isinstance(value, list) and value}
     if "grid" in out:
         result["grid"] = out["grid"]
     result["sae_fvu"] = sse / (total_sq - (total.pow(2).sum() / count).item())
     return result
 
 
-def predict_splits(model, test_loader, args, device):
-    """Run the model on the test set and on the training set (with the eval transform).
-
-    Args:
-        model (ConceptModel): Trained model.
-        test_loader (DataLoader): Test loader (its dataset's transform is reused for training images).
-        args (argparse.Namespace): Run settings (``dataset``, ``data_root``, ``batch_size``,
-            ``num_workers``).
-        device (torch.device): Device to run on.
-
-    Returns:
-        tuple[dict, dict, Dataset]: ``(out_train, out_test, train_dataset)``, see `predict`.
-    """
-    test_ds = test_loader.dataset
-    train_ds = build_dataset(args.dataset, True, test_ds.transform, args.data_root)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, num_workers=args.num_workers)
-    return predict(model, train_loader, device), predict(model, test_loader, device), train_ds
-
-
 def patch_map(out, concept):
-    """Activation of one concept in every region of every image.
-
-    Args:
-        out (dict): Patch-level output of `predict`.
-        concept (int): Concept index.
-
-    Returns:
-        torch.Tensor: ``[N, R]`` activations (0 where the concept is off); reshape to ``grid``
-        for a map.
-    """
+    """Activation of one concept in every region of every image, ``[N, R]`` (0 where off)."""
     return ((out["patch_idx"] == concept) * out["patch_val"].float()).sum(-1)
 
 
 def region_counts(out):
-    """In how many regions each concept is on, per image.
-
-    Args:
-        out (dict): Patch-level output of `predict`.
-
-    Returns:
-        torch.Tensor: ``[N, n_concepts]`` region counts.
-    """
+    """In how many regions each concept is on, per image: ``[N, n_concepts]``."""
     n = len(out["patch_idx"])
     counts = torch.zeros(n, out["concepts"].shape[1])
     counts.scatter_add_(1, out["patch_idx"].reshape(n, -1).long(), (out["patch_val"].reshape(n, -1) > 0).float())
     return counts
 
 
-def strong_presence(strength_train, strength, share):
-    """Binary concepts that count only strong activations.
+def summaries(out_train, out_test):
+    """Per-image binary features built from the concepts, in several variants.
 
-    Each concept gets its own threshold: the activation exceeded in ``share`` of the training
-    images. A concept that is on almost everywhere (e.g. a generic texture) then only counts where
-    it is unusually strong, which makes every concept selective.
-
-    Args:
-        strength_train (torch.Tensor): ``[N_train, n_concepts]`` concept strengths (`predict`'s
-            ``z``) on the training images, to set the thresholds.
-        strength (torch.Tensor): ``[N, n_concepts]`` strengths to binarize.
-        share (float): Largest share of training images in which a concept may count as present.
-
-    Returns:
-        torch.Tensor: ``[N, n_concepts]`` binary concepts.
-    """
-    threshold = torch.quantile(strength_train.float(), 1 - share, dim=0).clamp(min=1e-6)
-    return (strength.float() > threshold).float()
-
-
-def extent_concepts(counts, min_regions=(1, 4, 16)):
-    """Binary "concept on in at least n regions" features, for several n.
+    * ``present``: concept on (patch site: in some region). Atom ``has(_, c12)`` / ``c12``.
+    * ``strong_50`` / ``strong_25`` / ``strong_10``: concept stronger than a per-concept threshold
+      that at most 50 / 25 / 10 % of training images exceed. Makes generic, almost-always-on
+      concepts selective. Atom ``strong(c12)``.
+    * ``extent`` (patch site): concept on in at least 1 / 4 / 16 regions. Atom ``regions(c12, 4)``
+      ("in at least 4 regions").
 
     Args:
-        counts (torch.Tensor): ``[N, n_concepts]`` from `region_counts`.
-        min_regions (Sequence[int]): The values of n.
+        out_train (dict): `encode_dataset` output on the training images.
+        out_test (dict): `encode_dataset` output on the test images.
 
     Returns:
-        torch.Tensor: ``[N, len(min_regions) * n_concepts]``; block i holds ``counts >= min_regions[i]``.
+        dict[str, dict]: Per variant: ``train`` / ``test`` features ``[N, F]``, ``concept``
+        ``[F]`` (concept index of each feature) and ``atoms`` (Prolog atom of each feature).
     """
-    return torch.cat([(counts >= n).float() for n in min_regions], 1)
+    m = out_train["concepts"].shape[1]
+    concepts = torch.arange(m)
+    patch = "patch_idx" in out_train
+    result = {"present": dict(train=out_train["concepts"], test=out_test["concepts"], concept=concepts,
+                              atoms=[f"has(_, c{c})" if patch else f"c{c}" for c in range(m)])}
+    for share in STRONG_SHARES:
+        threshold = torch.quantile(out_train["strength"].float(), 1 - share, dim=0).clamp(min=1e-6)
+        result[f"strong_{share * 100:.0f}"] = dict(
+            train=(out_train["strength"] > threshold).float(), test=(out_test["strength"] > threshold).float(),
+            concept=concepts, atoms=[f"strong(c{c})" for c in range(m)])
+    if patch:
+        counts_train, counts_test = region_counts(out_train), region_counts(out_test)
+        result["extent"] = dict(
+            train=torch.cat([(counts_train >= n).float() for n in EXTENT_REGIONS], 1),
+            test=torch.cat([(counts_test >= n).float() for n in EXTENT_REGIONS], 1),
+            concept=concepts.repeat(len(EXTENT_REGIONS)),
+            atoms=[f"regions(c{c}, {n})" for n in EXTENT_REGIONS for c in range(m)])
+    return result
 
 
 # --------------------------------------------------------------------------------------------
-# Rule and concept metrics
+# Rules
 # --------------------------------------------------------------------------------------------
-
-def class_groups(class_names):
-    """Coarse class groups from the last word of each class name (CUB: "Warbler", "Sparrow", ...).
-
-    Args:
-        class_names (list[str]): Class names.
-
-    Returns:
-        torch.Tensor: ``[classes]`` group index of each class.
-    """
-    words = [name.split()[-1].lower() for name in class_names]
-    ids = {w: i for i, w in enumerate(dict.fromkeys(words))}
-    return torch.tensor([ids[w] for w in words])
-
-
-def rule_metrics(rules, concepts, labels, classifier_preds, groups=None):
-    """Metrics of the extracted (discrete) rules.
-
-    Args:
-        rules (RuleLayer): Rule layer whose extracted rules are evaluated.
-        concepts (torch.Tensor): ``[N, n_concepts]`` binary concepts.
-        labels (torch.Tensor): ``[N]`` true labels.
-        classifier_preds (torch.Tensor): ``[N]`` classifier predictions (what the rules explain).
-        groups (torch.Tensor, optional): Class groups from `class_groups`; adds ``group_fidelity``.
-
-    Returns:
-        dict[str, float]:
-
-        * ``rule_acc``: rules predict the true label.
-        * ``fidelity``: rules agree with the classifier.
-        * ``fidelity_fired``: fidelity on the images where the winning rule fully fires.
-        * ``group_fidelity``: rules and classifier pick classes from the same group.
-        * ``coverage``: share of images where the winning rule fully fires (not just closest).
-        * ``ambiguity``: classes whose rule fully fires, on images where any does (ideal 1).
-        * ``mean_rule_len``: literals per non-empty rule.
-    """
-    scores = rules.class_scores(concepts.float().to(rules.theta.device)).cpu()
-    best, preds = scores.max(-1)
-    fired = best >= 0
-    agree = preds == classifier_preds
-    n_firing = (scores >= 0).sum(-1)
-    lengths = rules.rule_masks().sum(-1).cpu()
-    m = dict(
-        rule_acc=(preds == labels).float().mean().item(),
-        fidelity=agree.float().mean().item(),
-        fidelity_fired=agree[fired].float().mean().nan_to_num().item(),
-    )
-    if groups is not None:
-        m["group_fidelity"] = (groups[preds] == groups[classifier_preds]).float().mean().item()
-    return m | dict(
-        coverage=fired.float().mean().item(),
-        ambiguity=n_firing[n_firing > 0].float().mean().nan_to_num().item(),
-        mean_rule_len=lengths[lengths > 0].float().mean().nan_to_num().item(),
-    )
-
-
-def metrics(out, rules, groups=None):
-    """Classifier, rule and SAE metrics on the output of `predict`.
-
-    Args:
-        out (dict): Output of `predict`.
-        rules (RuleLayer): Rule layer to evaluate.
-        groups (torch.Tensor, optional): Class groups, see `rule_metrics`.
-
-    Returns:
-        dict[str, float]: ``acc`` (classifier accuracy), the `rule_metrics`, ``sae_fvu`` and
-        ``dead_concepts`` (concepts never on in any image).
-    """
-    preds = out["logits"].argmax(-1)
-    return dict(
-        acc=(preds == out["labels"]).float().mean().item(),
-        **rule_metrics(rules, out["concepts"], out["labels"], preds, groups),
-        sae_fvu=out["sae_fvu"],
-        dead_concepts=(out["concepts"].sum(0) == 0).sum().item(),
-    )
-
-
-def explain_prediction(rules, concepts):
-    """Explain the rules' prediction for one image.
-
-    Args:
-        rules (RuleLayer): Rule layer.
-        concepts (torch.Tensor): ``[n_concepts]`` binary concepts of the image.
-
-    Returns:
-        dict: ``pred`` (class the rules predict), ``fired`` (its rule fully fires) and
-        ``literals``: the winning rule as a list of ``(concept, negated, satisfied)``.
-    """
-    c = concepts.float().to(rules.theta.device)[None]
-    pred = rules.class_scores(c)[0].argmax().item()
-    rows = torch.arange(pred * rules.rules_per_class, (pred + 1) * rules.rules_per_class)
-    masks = rules.rule_masks()[rows]
-    lit = rules.literals(c)[0]
-    missing = ((1 - lit) * masks).sum(-1)
-    length = masks.sum(-1)
-    score = (-missing * (lit.numel() + 1) + length).masked_fill(length == 0, float("-inf"))
-    best = score.argmax().item()
-    m = rules.n_concepts
-    literals = [(j % m, j >= m, bool(lit[j] > 0)) for j in masks[best].nonzero().flatten().tolist()]
-    return dict(pred=pred, fired=bool(missing[best] == 0 and length[best] > 0), literals=literals)
-
 
 def _fit(module, x, targets, loss_extra=None, steps=3000, lr=1e-2, batch_size=64):
     """Train ``module`` with cross-entropy on minibatches of ``(x, targets)`` (plus ``loss_extra()``)."""
@@ -286,33 +146,76 @@ def _fit(module, x, targets, loss_extra=None, steps=3000, lr=1e-2, batch_size=64
     return module
 
 
-def fit_rules(concepts, targets, n_classes, rules_per_class=1, rule_sparsity=0.0, negation=False, seed=0):
-    """Train a rule layer on fixed binary concepts (for sweeps and the human-attribute baseline).
+def fit_rules(features, targets, n_classes, sparsity, steps=3000, seed=0):
+    """Learn one rule per class that reproduces ``targets`` from binary features.
 
     Args:
-        concepts (torch.Tensor): ``[N, n_concepts]`` binary concepts.
-        targets (torch.Tensor): ``[N]`` classes to reproduce (usually the classifier's predictions).
+        features (torch.Tensor): ``[N, F]`` binary features.
+        targets (torch.Tensor): ``[N]`` classes to reproduce (the classifier's predictions).
         n_classes (int): Number of classes.
-        rules_per_class (int): Rules (disjuncts) per class.
-        rule_sparsity (float): Weight of the rule-length penalty.
-        negation (bool): Allow "not concept" literals.
-        seed (int): Random seed (initialization and minibatches).
+        sparsity (float): Weight of the rule-length penalty.
+        steps (int): Training steps (minibatches of 64).
+        seed (int): Random seed.
 
     Returns:
-        RuleLayer: The trained rule layer (on the CPU).
+        RuleLayer: The trained rules (on the CPU).
     """
     torch.manual_seed(seed)
-    rules = RuleLayer(concepts.shape[1], n_classes, rules_per_class, negation)
-    return _fit(rules, concepts.float(), targets, lambda: rule_sparsity * rules.complexity())
+    rules = RuleLayer(features.shape[1], n_classes)
+    return _fit(rules, features.float(), targets, lambda: sparsity * rules.complexity(), steps=steps)
+
+
+def class_groups(class_names):
+    """Coarse class groups from the last word of each class name (CUB: "Warbler", "Sparrow", ...).
+
+    Returns:
+        torch.Tensor: ``[classes]`` group index of each class.
+    """
+    words = [name.split()[-1].lower() for name in class_names]
+    ids = {w: i for i, w in enumerate(dict.fromkeys(words))}
+    return torch.tensor([ids[w] for w in words])
+
+
+def rule_metrics(rules, features, labels, model_preds, groups=None):
+    """How well the extracted rules reproduce the classifier.
+
+    Args:
+        rules (RuleLayer): Trained rules.
+        features (torch.Tensor): ``[N, F]`` binary features.
+        labels (torch.Tensor): ``[N]`` true labels.
+        model_preds (torch.Tensor): ``[N]`` classifier predictions.
+        groups (torch.Tensor, optional): Class groups from `class_groups`.
+
+    Returns:
+        dict[str, float]:
+
+        * ``fidelity``: rules agree with the classifier; ``rule_acc``: with the true labels.
+        * ``fidelity_fired``: fidelity on images where the winning rule fully fires.
+        * ``group_fidelity``: rules and classifier pick classes from the same group.
+        * ``coverage``: share of images where the winning rule fully fires (else the closest
+          rule decides); ``ambiguity``: classes whose rule fires, where any does (ideal 1).
+        * ``mean_rule_len``: features per non-empty rule.
+    """
+    scores = rules.class_scores(features).cpu()
+    best, preds = scores.max(-1)
+    fired = best >= 0
+    agree = preds == model_preds
+    n_firing = (scores >= 0).sum(-1)
+    lengths = rules.rule_masks().sum(-1).cpu()
+    m = dict(fidelity=agree.float().mean().item(), rule_acc=(preds == labels).float().mean().item(),
+             fidelity_fired=agree[fired].float().mean().nan_to_num().item())
+    if groups is not None:
+        m["group_fidelity"] = (groups[preds] == groups[model_preds]).float().mean().item()
+    return m | dict(coverage=fired.float().mean().item(),
+                    ambiguity=n_firing[n_firing > 0].float().mean().nan_to_num().item(),
+                    mean_rule_len=lengths[lengths > 0].float().mean().nan_to_num().item())
 
 
 def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
-    """Fidelity of a linear model from ``x`` to the classifier's predictions.
-
-    Not interpretable, but an upper bound for what rules over ``x`` can explain.
+    """Fidelity of a linear model on the same inputs: an upper bound for what rules can explain.
 
     Args:
-        x_train (torch.Tensor): ``[N, d]`` training inputs.
+        x_train (torch.Tensor): ``[N, d]`` training inputs (standardized internally).
         targets (torch.Tensor): ``[N]`` classifier predictions on the training images.
         x_test (torch.Tensor): ``[M, d]`` test inputs.
         test_targets (torch.Tensor): ``[M]`` classifier predictions on the test images.
@@ -323,149 +226,192 @@ def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
         float: Share of test images where the linear model agrees with the classifier.
     """
     torch.manual_seed(seed)
-    mean, std = x_train.float().mean(0), x_train.float().std(0).clamp(min=1e-6)  # standardize inputs
+    mean, std = x_train.float().mean(0), x_train.float().std(0).clamp(min=1e-6)
     scale = lambda x: (x.float() - mean) / std
     lin = _fit(torch.nn.Linear(x_train.shape[1], n_classes), scale(x_train), targets)
     with torch.no_grad():
         return (lin(scale(x_test)).argmax(-1) == test_targets).float().mean().item()
 
 
-def linear_bounds(out_train, out_test):
-    """Linear fidelity on the concept strengths and on the binary concepts.
+def shared_signatures(features, preds, n_classes, stable=0.8, common=0.5):
+    """Share of classes whose stable features are all common in another class too.
 
-    Comparing these with the rules' fidelity shows whether the SAE, the binarization or the
-    rule form loses most.
-
-    Args:
-        out_train (dict): `predict` output on the training images.
-        out_test (dict): `predict` output on the test images.
+    A feature is stable for a class if it is on in ``>= stable`` of the images the classifier
+    assigns to the class, common if in ``>= common``. High values mean similar classes share
+    their signature, which no conjunction of these features can tell apart.
 
     Returns:
-        dict[str, float]: ``linear_fidelity_z`` and ``linear_fidelity_concepts``.
-    """
-    targets, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
-    n_classes = out_train["logits"].shape[1]
-    return {f"linear_fidelity_{key}": linear_fidelity(out_train[key], targets, out_test[key], test_preds, n_classes)
-            for key in ["z", "concepts"]}
-
-
-def species_profile(concepts, preds, n_classes):
-    """How often each concept is on in the images the classifier assigns to each species.
-
-    Args:
-        concepts (torch.Tensor): ``[N, n_concepts]`` binary concepts.
-        preds (torch.Tensor): ``[N]`` classifier predictions.
-        n_classes (int): Number of classes.
-
-    Returns:
-        torch.Tensor: ``[classes, n_concepts]`` frequencies (0 for species without images).
+        float: Share over classes that have at least one stable feature.
     """
     onehot = F.one_hot(preds, n_classes).float()
-    return (onehot.T @ concepts.float()) / onehot.sum(0).clamp(min=1)[:, None]
-
-
-def species_consistency(concepts, preds, n_classes, stable=0.8, common=0.5):
-    """Do species show a consistent, distinctive set of concepts?
-
-    Args:
-        concepts (torch.Tensor): ``[N, n_concepts]`` binary concepts.
-        preds (torch.Tensor): ``[N]`` classifier predictions (define each species' images).
-        n_classes (int): Number of classes.
-        stable (float): Frequency from which a concept counts as stable for a species.
-        common (float): Frequency from which a concept counts as common for a species.
-
-    Returns:
-        dict[str, float]:
-
-        * ``top_freq``: median over species of how often its most common concept is on. Low
-          means species show different concepts on different images (variants).
-        * ``n_stable``: median number of concepts on in ``>= stable`` of a species' images.
-        * ``shared``: share of species (with stable concepts) whose stable concepts are all
-          common in another species too. High means similar species share their signature.
-    """
-    freq = species_profile(concepts, preds, n_classes)[torch.bincount(preds, minlength=n_classes) > 0]
+    freq = (onehot.T @ features.float()) / onehot.sum(0).clamp(min=1)[:, None]
+    freq = freq[onehot.sum(0) > 0]
     is_stable, is_common = freq >= stable, freq >= common
-    contained = (is_stable.float() @ (~is_common).float().T) == 0  # k's stable concepts all common in j
+    contained = (is_stable.float() @ (~is_common).float().T) == 0
     contained.fill_diagonal_(False)
-    has_stable = is_stable.any(1)
-    return dict(
-        top_freq=freq.max(1).values.median().item(),
-        n_stable=is_stable.sum(1).float().median().item(),
-        shared=contained.any(1)[has_stable].float().mean().nan_to_num().item(),
-    )
+    return contained.any(1)[is_stable.any(1)].float().mean().nan_to_num().item()
 
 
-def merge_by_firing(concepts, preds, n_classes, threshold, max_overlap=0.1):
-    """Group interchangeable concepts: same species, but rarely the same image.
-
-    Two concepts are interchangeable if their per-species firing profiles have cosine similarity
-    ``>= threshold`` and their Jaccard overlap across images is ``<= max_overlap`` (like the
-    front- and side-view variant of a marking). Every pair in a group must satisfy both, so
-    concepts that fire together (e.g. a species' bill and its wing) are never merged, not even
-    through a chain of other concepts.
+def explain_prediction(rules, features):
+    """Explain the rules' prediction for one image.
 
     Args:
-        concepts (torch.Tensor): ``[N, n_concepts]`` binary concepts (training images).
-        preds (torch.Tensor): ``[N]`` classifier predictions.
-        n_classes (int): Number of classes.
-        threshold (float): Minimum profile similarity.
-        max_overlap (float): Maximum co-firing overlap.
+        rules (RuleLayer): Trained rules.
+        features (torch.Tensor): ``[F]`` binary features of the image.
 
     Returns:
-        torch.Tensor: ``[n_concepts]`` group ids ``0..n_groups-1``; use with `apply_merge`.
+        dict: ``pred`` (class the rules predict), ``fired`` (its rule fully fires) and
+        ``literals``: the rule's features as ``(feature, satisfied)`` pairs.
     """
-    c = concepts.float()
-    profile = F.normalize(species_profile(c, preds, n_classes), dim=0)
-    sim = profile.T @ profile
-    inter = c.T @ c
-    n = c.sum(0)
-    overlap = inter / (n[:, None] + n[None, :] - inter).clamp(min=1)
-    ok = (sim >= threshold) & (overlap <= max_overlap)
-    i, j = torch.triu(ok, diagonal=1).nonzero(as_tuple=True)
-    order = sim[i, j].argsort(descending=True)
-    group = list(range(len(n)))
-    members = {g: [g] for g in group}
-    for a, b in zip(i[order].tolist(), j[order].tolist()):  # most similar pairs first
-        ga, gb = group[a], group[b]
-        if ga == gb or not ok[members[ga]][:, members[gb]].all():
-            continue
-        for x in members[gb]:
-            group[x] = ga
-        members[ga] += members.pop(gb)
-    return torch.unique(torch.tensor(group), return_inverse=True)[1]
-
-
-def apply_merge(concepts, group_ids):
-    """OR each group of concepts into one concept (``g :- c15.  g :- c427.``).
-
-    Args:
-        concepts (torch.Tensor): ``[N, n_concepts]`` binary concepts.
-        group_ids (torch.Tensor): ``[n_concepts]`` group ids from `merge_by_firing`.
-
-    Returns:
-        torch.Tensor: ``[N, n_groups]`` binary merged concepts.
-    """
-    return ((concepts.float() @ F.one_hot(group_ids).float()) > 0).float()
+    pred = rules.class_scores(features[None])[0].argmax().item()
+    rule = rules.rule_masks()[pred].cpu()
+    literals = [(j, bool(features[j] > 0)) for j in rule.nonzero().flatten().tolist()]
+    return dict(pred=pred, fired=bool(rule.any()) and all(s for _, s in literals), literals=literals)
 
 
 # --------------------------------------------------------------------------------------------
-# CUB: where do patch concepts fire? (part keypoints and bounding boxes)
+# Do the rules reflect what the classifier uses?
+# --------------------------------------------------------------------------------------------
+
+def rule_concepts(rules, feature_concept, n_concepts):
+    """``[classes, n_concepts]`` bool: the concepts each rule uses (via any of its features)."""
+    masks = rules.rule_masks().cpu().float()
+    return (masks @ F.one_hot(feature_concept, n_concepts).float()) > 0
+
+
+@torch.no_grad()
+def remove_concepts(classifier, sae, site, x, remove):
+    """Classifier logits after removing concepts from its activations at the concept site.
+
+    The removed concepts' SAE contributions are subtracted wherever they are on; everything else,
+    including the SAE's reconstruction error, stays.
+
+    Args:
+        classifier (Classifier): The model being explained.
+        sae (TopKSAE): The SAE that defines the concepts.
+        site (str): Concept site.
+        x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
+        remove (torch.Tensor): ``[B, n_concepts]`` bool, the concepts to remove per image.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Logits ``[B, classes]`` before and after.
+    """
+    acts, ctx = classifier.split(x, site)
+    z = sae.encode(acts)
+    mask = remove.float().to(z.device)
+    delta = (z * (mask[:, None] if z.dim() == 3 else mask)) @ sae.dec.weight.T
+    return classifier.finish(acts, ctx, site), classifier.finish(acts - delta, ctx, site)
+
+
+@torch.no_grad()
+def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_preds, fired, device, seed=0):
+    """Causal test of the rules: edit the concepts inside the classifier and watch its decision.
+
+    For every test image where the rule of the classifier's predicted class fully fires, the
+    activations at the concept site are edited and the rest of the classifier is run:
+
+    * necessity: remove the rule's concepts (subtract their SAE contributions, everywhere they are
+      on). Does the classifier change its decision?
+    * sufficiency: keep only the rule's concepts (plus the SAE's bias). Does it keep its decision?
+
+    Both are compared with as many random concepts that are active in the same image, and
+    ``sufficiency_all`` keeps all concepts but drops the SAE's reconstruction error.
+
+    Args:
+        classifier (Classifier): The model being explained.
+        sae (TopKSAE): The SAE that defines the concepts.
+        site (str): Concept site.
+        loader (DataLoader): Unshuffled test loader (the one ``out`` was computed on).
+        out (dict): `encode_dataset` output on the test images.
+        concept_mask (torch.Tensor): ``[classes, n_concepts]`` from `rule_concepts`.
+        rule_preds (torch.Tensor): ``[N]`` rule predictions.
+        fired (torch.Tensor): ``[N]`` whether the winning rule fully fires.
+        device (torch.device): Device to run on.
+        seed (int): Seed for the random control concepts.
+
+    Returns:
+        dict[str, float]: ``necessity``, ``necessity_random``, ``sufficiency``,
+        ``sufficiency_random``, ``sufficiency_all`` (shares of tested images) and
+        ``tested_images``.
+    """
+    classifier.eval()
+    model_preds = out["logits"].argmax(-1)
+    selected = fired & (rule_preds == model_preds)
+    g = torch.Generator().manual_seed(seed)
+    keys = ["necessity", "necessity_random", "sufficiency", "sufficiency_random", "sufficiency_all"]
+    hits, n, start = dict.fromkeys(keys, 0), 0, 0
+    for x, _ in loader:
+        local = selected[start:start + len(x)].nonzero().flatten()  # selected images in this batch
+        ids = start + local
+        start += len(x)
+        if not len(ids):
+            continue
+        acts, ctx = classifier.split(x[local].to(device), site)
+        z = sae.encode(acts)
+        target = model_preds[ids].to(device)
+        rule = concept_mask[model_preds[ids]].to(device)
+        active = (z > 0).any(1) if site == "patch" else z > 0
+        rand = torch.zeros_like(rule)
+        for i in range(len(ids)):  # as many random active concepts as the rule has
+            candidates = (active[i] & ~rule[i]).nonzero().flatten().cpu()
+            pick = candidates[torch.randperm(len(candidates), generator=g)[: int(rule[i].sum())]]
+            rand[i, pick.to(device)] = True
+        part = lambda mask: (z * (mask[:, None] if z.dim() == 3 else mask)) @ sae.dec.weight.T
+        keeps = lambda a: classifier.finish(a, ctx, site).argmax(-1) == target
+        hits["necessity"] += (~keeps(acts - part(rule.float()))).sum().item()
+        hits["necessity_random"] += (~keeps(acts - part(rand.float()))).sum().item()
+        hits["sufficiency"] += keeps(part(rule.float()) + sae.dec.bias).sum().item()
+        hits["sufficiency_random"] += keeps(part(rand.float()) + sae.dec.bias).sum().item()
+        hits["sufficiency_all"] += keeps(sae.dec(z)).sum().item()
+        n += len(ids)
+    return {key: value / max(n, 1) for key, value in hits.items()} | {"tested_images": n}
+
+
+def contribution_alignment(classifier, sae, out, concept_mask):
+    """Image site only: compare the rules with each concept's exact contribution to the logits.
+
+    The head is linear, so concept c contributes ``strength_c * (W_k . d_c)`` to class k's logit,
+    where ``W_k`` is the head's row for k and ``d_c`` the concept's decoder direction.
+
+    Args:
+        classifier (Classifier): The model being explained.
+        sae (TopKSAE): Image-site SAE.
+        out (dict): `encode_dataset` output (for the concepts' typical strength).
+        concept_mask (torch.Tensor): ``[classes, n_concepts]`` from `rule_concepts`.
+
+    Returns:
+        dict[str, float]: ``rule_concepts_supporting``: share of (rule, concept) pairs where the
+        concept raises its rule's class; ``rule_concepts_supporting_chance``: the same for random
+        classes; ``rule_concepts_rank``: median percentile of the concept's typical contribution
+        among all concepts for that class (1 = largest).
+    """
+    with torch.no_grad():
+        unit = (classifier.net.get_classifier().weight @ sae.dec.weight).cpu()  # [classes, n_concepts]
+    on = out["concepts"].sum(0).clamp(min=1)
+    typical = unit * ((out["strength"] * out["concepts"]).sum(0) / on)  # contribution when on
+    k, c = concept_mask.nonzero(as_tuple=True)
+    rank = (typical[k] < typical[k, c][:, None]).float().mean(1)
+    return dict(rule_concepts_supporting=(unit[k, c] > 0).float().mean().item(),
+                rule_concepts_supporting_chance=(unit[:, c] > 0).float().mean().item(),
+                rule_concepts_rank=rank.median().item())
+
+
+# --------------------------------------------------------------------------------------------
+# CUB: where do concepts fire, how to describe them, and a human-attribute baseline
 # --------------------------------------------------------------------------------------------
 
 def cub_regions(dataset, grid, radius=1):
     """Locate CUB's parts and bird boxes on the region grid of the transformed images.
 
     Args:
-        dataset (CUB200): Dataset with the eval transform (the one `predict` used).
-        grid (tuple[int, int]): Region grid ``(rows, cols)``, from `predict`'s output.
-        radius (int): A region is "at" a part if it is within ``radius`` cells (in rows and
-            columns) of the cell containing the part's keypoint.
+        dataset (CUB200): Dataset with the eval transform.
+        grid (tuple[int, int]): Region grid ``(rows, cols)``.
+        radius (int): A region is "at" a part if within ``radius`` cells of the keypoint's cell.
 
     Returns:
-        dict: ``part_names`` (list[str]); ``part_xy`` ``[N, P, 2]`` keypoints in crop pixels;
-        ``visible`` ``[N, P]`` (annotated and inside the crop); ``near`` ``[N, P, R]`` (region
-        is at the part); ``in_box`` ``[N, R]`` (region center inside the bird box); ``crop``
-        ``(height, width)``.
+        dict: ``part_names``; ``part_xy`` ``[N, P, 2]`` keypoints in crop pixels; ``visible``
+        ``[N, P]``; ``near`` ``[N, P, R]`` (region is at the part); ``in_box`` ``[N, R]``
+        (region center inside the bird box).
     """
     names, locs = load_cub_parts(dataset.root)
     ids = torch.tensor(dataset.ids) - 1
@@ -473,237 +419,123 @@ def cub_regions(dataset, grid, radius=1):
     sizes = dataset.image_sizes()
     xy, (h, w) = to_crop_coords(locs[..., :2], sizes, dataset.transform)
     rows, cols = grid
-    inside = (xy[..., 0] >= 0) & (xy[..., 0] < w) & (xy[..., 1] >= 0) & (xy[..., 1] < h)
-    visible = (locs[..., 2] > 0) & inside
-    part_row = (xy[..., 1] / h * rows).floor().clamp(0, rows - 1)
-    part_col = (xy[..., 0] / w * cols).floor().clamp(0, cols - 1)
-    region_row = torch.arange(rows * cols) // cols
-    region_col = torch.arange(rows * cols) % cols
-    near = (visible[..., None]
-            & ((part_row[..., None] - region_row).abs() <= radius)
+    visible = (locs[..., 2] > 0) & (xy[..., 0] >= 0) & (xy[..., 0] < w) & (xy[..., 1] >= 0) & (xy[..., 1] < h)
+    part_row = (xy[..., 1] / h * rows).floor()
+    part_col = (xy[..., 0] / w * cols).floor()
+    region_row, region_col = torch.arange(rows * cols) // cols, torch.arange(rows * cols) % cols
+    near = (visible[..., None] & ((part_row[..., None] - region_row).abs() <= radius)
             & ((part_col[..., None] - region_col).abs() <= radius))
-
     boxes = load_cub_boxes(dataset.root)[ids]
-    corners = torch.stack([boxes[:, :2], boxes[:, :2] + boxes[:, 2:]], 1)  # [N, 2, 2]
-    corners, _ = to_crop_coords(corners, sizes, dataset.transform)
-    center_x = (region_col + 0.5) * w / cols
-    center_y = (region_row + 0.5) * h / rows
-    in_box = ((center_x >= corners[:, 0, 0:1]) & (center_x <= corners[:, 1, 0:1])
-              & (center_y >= corners[:, 0, 1:2]) & (center_y <= corners[:, 1, 1:2]))
-    return dict(part_names=names, part_xy=xy, visible=visible, near=near, in_box=in_box, crop=(h, w))
+    corners, _ = to_crop_coords(torch.stack([boxes[:, :2], boxes[:, :2] + boxes[:, 2:]], 1), sizes, dataset.transform)
+    cx, cy = (region_col + 0.5) * w / cols, (region_row + 0.5) * h / rows
+    in_box = ((cx >= corners[:, 0, 0:1]) & (cx <= corners[:, 1, 0:1])
+              & (cy >= corners[:, 0, 1:2]) & (cy <= corners[:, 1, 1:2]))
+    return dict(part_names=names, part_xy=xy, visible=visible, near=near, in_box=in_box)
 
 
-def cub_part_eval(out, regions, rules, min_images=10, seed=0, chunk=64):
-    """Where do patch-level concepts fire: on the bird, and at which part?
+def cub_part_eval(out, regions, used, min_images=10, seed=0, chunk=64):
+    """Where do patch concepts fire: on the bird, and at which part?
 
-    For concept c and part p, ``hit[c, p]`` is the share of images (with c on somewhere and p
-    visible) in which c is on at p. As chance level, the same is computed with the part
-    locations of other, randomly paired images. Each concept's part is the one with the largest
-    gain over chance.
+    For concept c and part p, the hit rate is the share of images (c on somewhere, p visible)
+    where c is on at p. The chance level is the same with the part locations of randomly paired
+    other images. A concept is localized if its best part's hit rate is ``>= 0.5`` and at least
+    twice the chance level.
 
     Args:
-        out (dict): Patch-level `predict` output on the dataset ``regions`` was built for.
+        out (dict): Patch-site `encode_dataset` output on the dataset of ``regions``.
         regions (dict): Output of `cub_regions`.
-        rules (RuleLayer): Rules, to report on the concepts they use.
-        min_images (int): Minimum number of images (c on, p visible) for a part to be considered.
-        seed (int): Seed of the random pairing for the chance level.
-        chunk (int): Images processed at once (memory vs speed).
+        used (torch.Tensor): ``[n_concepts]`` bool, the concepts the rules use.
+        min_images (int): Minimum support for a part to be considered.
+        seed (int): Seed of the random pairing.
+        chunk (int): Images processed at once.
 
     Returns:
-        tuple[dict[str, float], dict]: Summary metrics, and per-concept details:
-
-        * metrics ``concepts_on_bird`` / ``rule_concepts_on_bird``: mean share of a concept's
-          activations inside the bird box (all alive / rule concepts); ``on_bird_chance``: share
-          of all regions inside boxes.
-        * metrics ``concepts_localized`` / ``rule_concepts_localized``: share of concepts whose
-          part hit is ``>= 0.5`` and at least twice the chance level.
-        * details ``part`` (list[str | None]), ``hit``, ``chance``, ``on_bird`` (``[n_concepts]``
-          tensors) and ``localized`` (``[n_concepts]`` bool).
+        tuple[dict[str, float], dict]: Metrics ``concepts_on_bird`` / ``rule_concepts_on_bird``
+        (mean share of activations inside the box; all alive / rule concepts),
+        ``on_bird_chance`` (share of regions inside boxes), ``concepts_localized`` /
+        ``rule_concepts_localized``; and per-concept details ``part``, ``hit``, ``chance``,
+        ``on_bird``, ``localized``.
     """
     idx, val = out["patch_idx"].long(), out["patch_val"].float()
     n_images, n_regions, _ = idx.shape
-    m = rules.n_concepts
+    m = out["concepts"].shape[1]
     near, visible, in_box = regions["near"], regions["visible"].float(), regions["in_box"].float()
     perm = torch.randperm(n_images, generator=torch.Generator().manual_seed(seed))
-    hits = torch.zeros(2, near.shape[1], m)  # [real / shuffled, parts, concepts]
+    hits = torch.zeros(2, near.shape[1], m)
     on_box, on_all = torch.zeros(m), torch.zeros(m)
     for start in range(0, n_images, chunk):
         sl = slice(start, start + chunk)
         active = torch.zeros(len(idx[sl]), n_regions, m)
-        active.scatter_add_(-1, idx[sl], (val[sl] > 0).float()).clamp_(max=1)  # [n, R, m]
+        active.scatter_add_(-1, idx[sl], (val[sl] > 0).float()).clamp_(max=1)
         for i, rows in enumerate([torch.arange(n_images)[sl], perm[sl]]):
             hits[i] += (torch.bmm(near[rows].float(), active) > 0).float().sum(0)
         on_box += torch.einsum("nr,nrm->m", in_box[sl], active)
         on_all += active.sum((0, 1))
     concepts = out["concepts"].float()
-    support = visible.T @ concepts  # images with part visible and concept on
-    support_shuffled = visible[perm].T @ concepts
-    hit = hits[0] / support.clamp(min=1)
-    chance = hits[1] / support_shuffled.clamp(min=1)
-    gain = (hit - chance).masked_fill(support < min_images, float("-inf"))
+    hit = hits[0] / (visible.T @ concepts).clamp(min=1)
+    chance = hits[1] / (visible[perm].T @ concepts).clamp(min=1)
+    gain = (hit - chance).masked_fill((visible.T @ concepts) < min_images, float("-inf"))
     best_gain, best_part = gain.max(0)
-    part_hit = hit.gather(0, best_part[None])[0]
-    part_chance = chance.gather(0, best_part[None])[0]
+    part_hit, part_chance = hit.gather(0, best_part[None])[0], chance.gather(0, best_part[None])[0]
     valid = best_gain > float("-inf")
     localized = valid & (part_hit >= 0.5) & (part_hit >= 2 * part_chance)
     on_bird = on_box / on_all.clamp(min=1)
-
     alive = concepts.sum(0) > 0
-    masks = rules.rule_masks().cpu()
-    used = masks[:, :m].any(0) & alive  # concepts in some rule (as positive literals) that ever fire
+    used = used & alive
     mean = lambda x, sel: x[sel].float().mean().nan_to_num().item()
-    summary = dict(
-        concepts_on_bird=mean(on_bird, alive), rule_concepts_on_bird=mean(on_bird, used),
-        on_bird_chance=regions["in_box"].float().mean().item(),
-        concepts_localized=mean(localized, alive), rule_concepts_localized=mean(localized, used),
-    )
+    metrics = dict(concepts_on_bird=mean(on_bird, alive), rule_concepts_on_bird=mean(on_bird, used),
+                   on_bird_chance=regions["in_box"].float().mean().item(),
+                   concepts_localized=mean(localized, alive), rule_concepts_localized=mean(localized, used))
     names = regions["part_names"]
     details = dict(part=[names[p] if v else None for p, v in zip(best_part.tolist(), valid.tolist())],
                    hit=part_hit, chance=part_chance, on_bird=on_bird, localized=localized)
-    return summary, details
+    return metrics, details
 
 
-# --------------------------------------------------------------------------------------------
-# CUB: comparison with human attributes
-# --------------------------------------------------------------------------------------------
+def describe_concepts(out, class_names, parts=None, top=2):
+    """A short, factual description of every concept.
 
-def balanced_accuracy(pred, target):
-    """Balanced accuracy of every binary predictor against every binary target.
+    Says which classes the concept fires on (share of its test images) and, with part details
+    from `cub_part_eval`, where it fires. No attribute names: matching concepts to attributes by
+    co-occurrence produced misleading names (e.g. sea backgrounds named after seabird bills).
 
     Args:
-        pred (torch.Tensor): ``[N, m]`` binary predictions.
-        target (torch.Tensor): ``[N, a]`` binary targets.
+        out (dict): `encode_dataset` output on the test images.
+        class_names (list[str]): Class names.
+        parts (dict, optional): Per-concept details from `cub_part_eval`.
+        top (int): Number of classes to name.
 
     Returns:
-        torch.Tensor: ``[m, a]`` balanced accuracy, i.e. the AUROC of a binary predictor
-        (0.5 = unrelated, 1 = identical).
+        list[str]: One description per concept.
     """
-    pos = target.sum(0).clamp(min=1)
-    neg = (1 - target).sum(0).clamp(min=1)
-    tpr = (pred.T @ target) / pos
-    tnr = ((1 - pred).T @ (1 - target)) / neg
-    return (tpr + tnr) / 2
+    concepts = out["concepts"].float()
+    per_class = F.one_hot(out["labels"], len(class_names)).float().T @ concepts  # [classes, n_concepts]
+    share = per_class / concepts.sum(0).clamp(min=1)
+    values, classes = share.topk(top, dim=0)
+    descriptions = []
+    for c in range(concepts.shape[1]):
+        text = ", ".join(f"{class_names[k]} {v:.0%}" for v, k in zip(values[:, c].tolist(), classes[:, c].tolist()))
+        if parts is not None:
+            where = (f"at {parts['part'][c]} ({parts['hit'][c]:.2f} vs {parts['chance'][c]:.2f})"
+                     if parts["localized"][c] else "not localized")
+            text = f"{where}, {parts['on_bird'][c]:.0%} on bird; {text}"
+        descriptions.append(text if concepts[:, c].any() else "never on")
+    return descriptions
 
 
 def cub_attributes(train_ds, test_ds, min_classes=10):
-    """CUB's human attributes, filtered and denoised to class level.
+    """Per-image CUB attributes, filtered as in Koh et al. (2020), for the human-attribute baseline.
 
-    Follows Koh et al. (2020): an attribute belongs to a class if most of the class's training
-    images have it, and only attributes that belong to ``>= min_classes`` classes are kept (93
-    with our filtering; the paper reports 112).
-
-    Args:
-        train_ds (CUB200): Training split.
-        test_ds (CUB200): Test split.
-        min_classes (int): Minimum number of classes an attribute must belong to.
+    An attribute is kept if most training images of at least ``min_classes`` classes have it
+    (93 attributes with our filtering; the paper reports 112).
 
     Returns:
-        dict: ``names`` (list[str]); ``class_attrs`` ``[classes, attrs]``; per-image ``train``
-        ``[N_train, attrs]`` and ``test`` ``[N_test, attrs]``; ``seen`` ``[classes]`` (class has
-        training images).
-
-    Raises:
-        ValueError: If no attribute passes the filter.
+        tuple[torch.Tensor, torch.Tensor, list[str]]: ``[N_train, A]`` and ``[N_test, A]`` 0/1
+        attributes, and the attribute names.
     """
     names, image_attrs = load_cub_attributes(test_ds.root)
-    n_classes = len(test_ds.classes)
-    train_attrs = image_attrs[torch.tensor(train_ds.ids) - 1]
-    train_y = torch.tensor(train_ds.targets)
-    class_attrs = torch.stack([train_attrs[train_y == k].mean(0) for k in range(n_classes)]) >= 0.5
+    train = image_attrs[torch.tensor(train_ds.ids) - 1]
+    y = torch.tensor(train_ds.targets)
+    class_attrs = torch.stack([train[y == k].mean(0) for k in range(len(test_ds.classes))]) >= 0.5
     keep = class_attrs.sum(0) >= min_classes
-    if not keep.any():
-        raise ValueError(f"No attribute belongs to >= {min_classes} classes")
-    return dict(
-        names=[n for n, k in zip(names, keep) if k],
-        class_attrs=class_attrs[:, keep].float(),
-        train=train_attrs[:, keep],
-        test=image_attrs[torch.tensor(test_ds.ids) - 1][:, keep],
-        seen=torch.bincount(train_y, minlength=n_classes) > 0,
-    )
-
-
-def cub_attribute_eval(model, out_train, out_test, train_ds, test_ds, rule_sparsity=0.0, groups=None,
-                       parts=None, threshold=0.75):
-    """Compare SAE concepts and rules with CUB's human attributes.
-
-    Args:
-        model (ConceptModel): Trained model.
-        out_train (dict): `predict` output on the training images.
-        out_test (dict): `predict` output on the test images.
-        train_ds (CUB200): Training split.
-        test_ds (CUB200): Test split.
-        rule_sparsity (float): Rule-length penalty for the human-attribute baseline.
-        groups (torch.Tensor, optional): Class groups, see `rule_metrics`.
-        parts (dict, optional): Details from `cub_part_eval`. If given, concepts localized at a
-            part are matched only against that part's attributes, and descriptions name the part.
-        threshold (float): Balanced accuracy from which a concept matches an attribute.
-
-    Returns:
-        tuple[dict[str, float], list[str], list[str]]: Metrics, a description of every concept
-        (for `model.format_rules` or plots), and the rules learned on human attributes (the
-        baseline). Metrics:
-
-        * ``concepts_matched`` / ``rule_concepts_matched``: share of concepts (alive / in rules)
-          whose best attribute has balanced accuracy ``>= threshold``.
-        * ``attributes_covered``: share of attributes matched by some alive concept.
-        * ``rule_groundedness`` (and ``_chance``): for well-matched positive rule concepts, share
-          whose attribute belongs to the rule's class.
-        * ``localized_rule_concepts_matched`` (with ``parts``): share of localized rule concepts
-          matching an attribute of their own part.
-        * ``attr_*``: `rule_metrics` of the same rule learner on per-image human attributes.
-    """
-    attrs = cub_attributes(train_ds, test_ds)
-    names, class_attrs, seen = attrs["names"], attrs["class_attrs"], attrs["seen"]
-    n_classes = len(test_ds.classes)
-
-    # 1. Match every concept to the attribute it predicts best on the test images.
-    concepts = out_test["concepts"]
-    score = balanced_accuracy(concepts, class_attrs[out_test["labels"]])  # [n_concepts, n_attrs]
-    best, match = score.max(1)
-    alive = concepts.sum(0) > 0
-    rules = model.rules
-    masks = rules.rule_masks().cpu()
-    positive = masks[:, :rules.n_concepts]
-    used = masks.view(len(masks), -1, rules.n_concepts).any(1).any(0)
-    m = dict(
-        n_attributes=len(names),
-        concepts_matched=(best[alive] >= threshold).float().mean().nan_to_num().item(),
-        rule_concepts_matched=(best[used] >= threshold).float().mean().nan_to_num().item(),
-        attributes_covered=(score[alive].max(0).values >= threshold).float().mean().nan_to_num().item()
-        if alive.any() else 0.0,
-    )
-
-    # 2. Concept descriptions; localized concepts are matched only against their part's attributes.
-    descriptions = [f"{names[a]} ({s:.2f})" for a, s in zip(match.tolist(), best.tolist())]
-    if parts is not None:
-        part_of = [p if loc else None for p, loc in zip(parts["part"], parts["localized"].tolist())]
-        allowed = torch.tensor([[p is not None and any(w in name.split("::")[0] for w in PART_ATTRIBUTE_WORDS.get(p, []))
-                                 for name in names] for p in part_of])
-        part_best, part_match = score.masked_fill(~allowed, -1).max(1)
-        has_part_attr = allowed.any(1)
-        for j, p in enumerate(part_of):
-            where = (f"at {p} ({parts['hit'][j]:.2f} vs {parts['chance'][j]:.2f} chance)" if p
-                     else "not localized")
-            what = (f"{names[part_match[j]]} ({part_best[j]:.2f})" if has_part_attr[j] else descriptions[j])
-            descriptions[j] = f"{where}, {parts['on_bird'][j]:.0%} on bird; {what}"
-        localized_used = used & torch.tensor([p is not None for p in part_of]) & has_part_attr
-        m["localized_rule_concepts_matched"] = (part_best[localized_used] >= threshold).float().mean().nan_to_num().item()
-
-    # 3. Groundedness: is the attribute behind each well-matched positive rule concept typical of
-    #    the rule's class?
-    rule_cls = torch.arange(len(masks)) // rules.rules_per_class
-    r, j = (positive & (best >= threshold)).nonzero(as_tuple=True)
-    prevalence = class_attrs[seen].mean(0)  # chance level: share of classes that have the attribute
-    m["rule_groundedness"] = class_attrs[rule_cls[r], match[j]].mean().nan_to_num().item()
-    m["rule_groundedness_chance"] = prevalence[match[j]].mean().nan_to_num().item()
-
-    # 4. Baseline: the same rule learner on per-image human attributes, fit to the same target
-    #    (the classifier's predictions on the training images). Class-level attributes would leak
-    #    the label, so per-image ones are used here.
-    attr_rules = fit_rules(
-        attrs["train"], out_train["logits"].argmax(-1),
-        n_classes, rules.rules_per_class, rule_sparsity, rules.negation,
-    )
-    baseline = rule_metrics(attr_rules, attrs["test"], out_test["labels"], out_test["logits"].argmax(-1), groups)
-    m.update({f"attr_{k}": v for k, v in baseline.items()})
-    return m, descriptions, format_rules(attr_rules, test_ds.classes, names)
+    return train[:, keep], image_attrs[torch.tensor(test_ds.ids) - 1][:, keep], [n for n, k in zip(names, keep) if k]
