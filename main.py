@@ -35,8 +35,8 @@ from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
 NUM_CLASSES = {"cub200": 200, "cifar100": 100}
 DEFAULT_K = {"image": 32, "patch": 8}
 DEFAULT_VIEWS = {"image": 10, "patch": 1}
-COLUMNS = ["features", "n", "per_image", "shared", "linear", "sparsity", "train_fid", "val_fid", "fidelity",
-           "fidelity_fired", "coverage", "ambiguity", "mean_rule_len"]  # columns of the rule sweep
+COLUMNS = ["features", "n", "per_image", "shared", "linear", "sparsity", "train_fid", "val_fid", "val_cov",
+           "fidelity", "fidelity_fired", "coverage", "ambiguity", "mean_rule_len"]  # columns of the rule sweep
 
 
 def print_row(row):
@@ -194,10 +194,37 @@ def train_concepts(args):
     torch.save(outputs, out_dir / "outputs.pt")
 
 
+@torch.no_grad()
+def encode_views(classifier, sae, site, dataset, views, batch_size, num_workers, dev):
+    """Concept outputs for ``views`` augmented passes over ``dataset``, concatenated view after view.
+
+    Row ``v * len(dataset) + i`` belongs to image ``i`` in view ``v``; see `evaluate.encode_dataset`.
+    """
+    loader = DataLoader(dataset, batch_size=batch_size, num_workers=num_workers)
+    outs = [encode_dataset(classifier, sae, site, loader, dev) for _ in range(views)]
+    return {key: torch.cat([o[key] for o in outs]) for key, value in outs[0].items() if torch.is_tensor(value)}
+
+
 def learn_rules(args):
-    """Stage 3: learn and choose rules, evaluate them, and write ``rules.pl`` and ``metrics.json``."""
+    """Stage 3: learn and choose rules, evaluate them, and write ``rules.pl`` and ``metrics.json``.
+
+    Rules are fit on 80% of the training images, each in its eval view plus ``--views`` augmented
+    views (targets: the classifier's prediction on each view), and chosen on the other 20%: the
+    best held-out fidelity among settings whose rules fully fire on at least ``--min-coverage``
+    of the held-out images.
+    """
     cargs, classifier, sae, data, outputs = load_concepts(args.concepts)
+    dev = next(classifier.parameters()).device
     out_train, out_test = outputs["train"], outputs["test"]
+    out_aug = None
+    if args.views:  # augmented training views, cached next to the other outputs
+        path = Path(args.concepts) / f"outputs_views{args.views}.pt"
+        if path.exists():
+            out_aug = torch.load(path)
+        else:
+            out_aug = encode_views(classifier, sae, cargs.site, data["train_loader"].dataset, args.views,
+                                   data["train_loader"].batch_size, data["train_loader"].num_workers, dev)
+            torch.save(out_aug, path)
     targets, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
     n_classes = out_train["logits"].shape[1]
     test_ds = data["test_loader"].dataset
@@ -206,38 +233,45 @@ def learn_rules(args):
     # hold out 20% of the training images to choose the feature variant and sparsity
     perm = torch.randperm(len(targets), generator=torch.Generator().manual_seed(0))
     fit_idx, val_idx = perm[len(perm) // 5:], perm[:len(perm) // 5]
+    fit_targets = targets[fit_idx]
+    if out_aug is not None:  # add the augmented views of the fitting images
+        aug_idx = (fit_idx[None] + len(targets) * torch.arange(args.views)[:, None]).flatten()
+        fit_targets = torch.cat([fit_targets, out_aug["logits"].argmax(-1)[aug_idx]])
 
     # reference: how much a linear model recovers from (non-binary) concept strengths
     ceilings = {"linear_strength": linear_fidelity(out_train["strength"], targets, out_test["strength"], test_preds,
-                                                   n_classes)}
+                                                   n_classes, device=dev)}
     if "attention" in out_train:
         ceilings["linear_attention_weighted"] = linear_fidelity(
-            attention_weighted_strength(out_train), targets, attention_weighted_strength(out_test), test_preds, n_classes)
+            attention_weighted_strength(out_train), targets, attention_weighted_strength(out_test), test_preds,
+            n_classes, device=dev)
     print("linear ceilings: " + ", ".join(f"{k} {v:.3f}" for k, v in ceilings.items()) + "\n")
 
-    variants = summaries(out_train, out_test)
+    variants = summaries(out_train, out_test, out_aug)
     names = [n for n in args.summaries if n in variants]
     print_row(dict(zip(COLUMNS, COLUMNS)))
-    table, best = [], None
+    table, candidates = [], []
     for name in names:
         s = variants[name]
-        linear = linear_fidelity(s["train"], targets, s["test"], test_preds, n_classes)
+        fit_features = s["train"][fit_idx] if out_aug is None else torch.cat([s["train"][fit_idx], s["extra"][aug_idx]])
+        linear = linear_fidelity(s["train"], targets, s["test"], test_preds, n_classes, device=dev)
         shared = shared_signatures(s["train"], targets, n_classes)
         for sparsity in args.sparsities:
-            rules = fit_rules(s["train"][fit_idx], targets[fit_idx], n_classes, sparsity, args.steps)
-            train_fid = rule_metrics(rules, s["train"][fit_idx], targets[fit_idx], targets[fit_idx])["fidelity"]
-            val_fid = rule_metrics(rules, s["train"][val_idx], targets[val_idx], targets[val_idx])["fidelity"]
+            rules = fit_rules(fit_features, fit_targets, n_classes, sparsity, args.steps, device=dev)
+            train_fid = rule_metrics(rules, fit_features, fit_targets, fit_targets)["fidelity"]
+            val = rule_metrics(rules, s["train"][val_idx], targets[val_idx], targets[val_idx])
             m = rule_metrics(rules, s["test"], out_test["labels"], test_preds, groups)
             row = dict(features=name, n=s["train"].shape[1], per_image=s["test"].sum(1).mean().item(),
-                       shared=shared, linear=linear, sparsity=sparsity, train_fid=train_fid, val_fid=val_fid) | m
+                       shared=shared, linear=linear, sparsity=sparsity, train_fid=train_fid,
+                       val_fid=val["fidelity"], val_cov=val["coverage"]) | m
             table.append(row)
             print_row(row)
-            if best is None or val_fid > best[0]:
-                best = (val_fid, name, sparsity, rules)
+            candidates.append((val["coverage"] >= args.min_coverage, val["fidelity"], name, sparsity, rules))
 
-    _, name, sparsity, rules = best
+    _, _, name, sparsity, rules = max(candidates, key=lambda c: c[:2])  # enough coverage first, then fidelity
     s = variants[name]
-    print(f"\nchosen on held-out training images: {name}, sparsity {sparsity}")
+    print(f"\nchosen on held-out training images: {name}, sparsity {sparsity} "
+          f"(held-out coverage >= {args.min_coverage} where possible)")
     metrics = dict(classifier_accuracy=(test_preds == out_test["labels"]).float().mean().item(),
                    sae_fvu=out_test["sae_fvu"], dead_concepts=(out_train["concepts"].sum(0) == 0).sum().item(),
                    features=name, sparsity=sparsity) | ceilings
@@ -261,7 +295,7 @@ def learn_rules(args):
     descriptions = describe_concepts(out_test, classes, parts) if classes else None
     if is_cub:
         attr_train, attr_test, _ = cub_attributes(data["train_eval"], test_ds)
-        attr_rules = fit_rules(attr_train[fit_idx], targets[fit_idx], n_classes, sparsity, args.steps)
+        attr_rules = fit_rules(attr_train[fit_idx], targets[fit_idx], n_classes, sparsity, args.steps, device=dev)
         metrics |= {f"attr_{k}": v for k, v in rule_metrics(attr_rules, attr_test, out_test["labels"], test_preds,
                                                              groups).items()}
 
@@ -311,10 +345,14 @@ def parse_args(argv=None):
 
     r = sub.add_parser("rules", help="learn and evaluate rules over the concepts")
     r.add_argument("concepts", help="folder of a concept run")
-    r.add_argument("--summaries", nargs="+",
-                   default=["present", "strong_50", "strong_25", "strong_10", "extent", "attended"])
+    r.add_argument("--summaries", nargs="+", default=["present", "strong_25", "attended", "attn_strong_25",
+                                                      "attn_strong_10"],
+                   help="feature variants to try (see evaluate.summaries; also strong_50, strong_10, extent)")
     r.add_argument("--sparsities", nargs="+", type=float, default=[0.03, 0.1, 0.3])
-    r.add_argument("--steps", type=int, default=3000, help="rule training steps")
+    r.add_argument("--steps", type=int, default=6000, help="rule training steps")
+    r.add_argument("--views", type=int, default=4, help="augmented views per training image for fitting (0 = none)")
+    r.add_argument("--min-coverage", type=float, default=0.25,
+                   help="choose among settings whose rules fully fire on at least this share of held-out images")
     return p.parse_args(argv)
 
 
