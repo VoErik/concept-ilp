@@ -1,12 +1,18 @@
-"""Refit only the rules of a trained run for a grid of settings. No retraining: rules depend only
-on the SAE concepts and the classifier's predictions, so each setting takes seconds.
+"""Refit only the rules of a trained run for a grid of settings, without retraining.
 
-Rows: concept merging x rules per species x rule sparsity. Merging ORs interchangeable concepts
-(they fire on the same species but rarely on the same image) into one concept. For each merge
-setting, three columns describe how consistently species show their concepts (see
-evaluate.species_consistency). On CUB, a second table refits the human-attribute baseline.
+Rules depend only on the concepts and the classifier's predictions, so each setting takes
+seconds. Works for image- and patch-level runs (patch level: a concept is on if it is on in some
+region).
 
-    uv run sweep_rules.py runs/vit_k32/model.pt
+Rows are concept merging x rules per species x rule sparsity. Merging ORs interchangeable
+concepts (same species, rarely the same image; see `evaluate.merge_by_firing`) into one. For each
+merge setting, ``top_freq``, ``n_stable`` and ``shared`` describe how consistently species show
+their concepts (see `evaluate.species_consistency`). On CUB, a second table refits the
+human-attribute baseline.
+
+Usage::
+
+    uv run sweep_rules.py runs/vit_patch/model.pt
 """
 
 import sys
@@ -24,6 +30,7 @@ COLUMNS = ["rule_acc", "fidelity", "fidelity_fired", "group_fidelity", "coverage
 
 
 def print_row(values, header):
+    """Print ``values`` right-aligned under the columns of ``header``."""
     print("  ".join(str(v).rjust(len(h)) for v, h in zip(values, header)))
 
 

@@ -1,3 +1,10 @@
+"""Datasets, loaders and CUB annotation helpers.
+
+Supported datasets are CUB-200-2011 (with its attribute, part and bounding-box annotations,
+which are used for evaluation only) and CIFAR-100. Images are transformed with the model's
+timm transforms, which are passed in by the caller.
+"""
+
 from pathlib import Path
 
 import numpy as np
@@ -5,6 +12,7 @@ import pandas as pd
 import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms as T
 from torchvision.datasets import CIFAR100
 
 DEFAULT_ROOTS = {
@@ -14,9 +22,25 @@ DEFAULT_ROOTS = {
 
 
 class CUB200(Dataset):
-    """Caltech-UCSD Birds-200-2011 with the official train/test split and 0-indexed labels."""
+    """Caltech-UCSD Birds-200-2011 with the official train/test split.
+
+    Attributes:
+        root (Path): Dataset folder (the one containing ``images.txt``).
+        ids (list[int]): 1-based CUB image ids, in dataset order. Used to look up annotations.
+        paths (list[Path]): Image files, in dataset order.
+        targets (list[int]): 0-based class labels, in dataset order.
+        classes (list[str]): Readable class names, e.g. ``"Black footed Albatross"``.
+        transform (callable | None): Applied to each PIL image.
+    """
 
     def __init__(self, root, train=True, transform=None):
+        """Read the split and label files.
+
+        Args:
+            root (str | Path): Path to the ``CUB_200_2011`` folder.
+            train (bool): Load the training split if True, otherwise the test split.
+            transform (callable, optional): Image transform, e.g. a timm eval transform.
+        """
         self.root = root = Path(root)
         read = lambda f, cols: pd.read_csv(root / f, sep=r"\s+", names=cols)
         df = (
@@ -25,7 +49,7 @@ class CUB200(Dataset):
             .merge(read("train_test_split.txt", ["id", "is_train"]), on="id")
         )
         df = df[df["is_train"] == int(train)]
-        self.ids = df["id"].tolist()  # 1-based CUB image ids, e.g. for load_cub_attributes
+        self.ids = df["id"].tolist()
         self.paths = [root / "images" / p for p in df["path"]]
         self.targets = (df["label"] - 1).tolist()
         self.classes = [
@@ -38,17 +62,34 @@ class CUB200(Dataset):
         return len(self.paths)
 
     def __getitem__(self, i):
+        """Return ``(image, label)`` for item ``i``; the image is transformed if a transform is set."""
         with Image.open(self.paths[i]) as img:
             img = img.convert("RGB")
         if self.transform is not None:
             img = self.transform(img)
         return img, self.targets[i]
 
+    def image_sizes(self):
+        """Original ``(width, height)`` of every image, in dataset order (reads file headers only)."""
+        sizes = []
+        for path in self.paths:
+            with Image.open(path) as img:
+                sizes.append(img.size)
+        return sizes
+
 
 def load_cub_attributes(root):
-    """CUB's 312 per-image attribute annotations (crowd-sourced, noisy).
+    """Load CUB's 312 per-image attribute annotations (crowd-sourced and noisy).
 
-    Returns (names, labels) where labels[id - 1] is the 0/1 attribute vector of image `id`.
+    Args:
+        root (str | Path): Path to the ``CUB_200_2011`` folder.
+
+    Returns:
+        tuple[list[str], torch.Tensor]: Attribute names such as ``"has_bill_shape::dagger"``, and a
+        ``[n_images, 312]`` 0/1 tensor where row ``id - 1`` belongs to CUB image ``id``.
+
+    Raises:
+        FileNotFoundError: If ``attributes.txt`` is in none of the usual places.
     """
     root = Path(root)
     # attributes.txt ships next to the CUB_200_2011 folder in the official archive
@@ -66,7 +107,96 @@ def load_cub_attributes(root):
     return names, labels
 
 
+def load_cub_parts(root):
+    """Load CUB's 15 part keypoints per image (beak, crown, left wing, ...).
+
+    Args:
+        root (str | Path): Path to the ``CUB_200_2011`` folder.
+
+    Returns:
+        tuple[list[str], torch.Tensor]: Part names such as ``"left wing"``, and a
+        ``[n_images, 15, 3]`` tensor of ``(x, y, visible)`` in original pixel coordinates, where
+        row ``id - 1`` belongs to CUB image ``id``.
+    """
+    root = Path(root)
+    names = [line.split(maxsplit=1)[1] for line in (root / "parts" / "parts.txt").read_text().splitlines()
+             if line.strip()]
+    rows = np.loadtxt(root / "parts" / "part_locs.txt", ndmin=2)
+    locs = torch.zeros(int(rows[:, 0].max()), len(names), 3)
+    locs[rows[:, 0].astype(int) - 1, rows[:, 1].astype(int) - 1] = torch.from_numpy(rows[:, 2:5]).float()
+    return names, locs
+
+
+def load_cub_boxes(root):
+    """Load CUB's bird bounding boxes.
+
+    Args:
+        root (str | Path): Path to the ``CUB_200_2011`` folder.
+
+    Returns:
+        torch.Tensor: ``[n_images, 4]`` boxes as ``(x, y, width, height)`` in original pixel
+        coordinates, where row ``id - 1`` belongs to CUB image ``id``.
+    """
+    rows = np.loadtxt(Path(root) / "bounding_boxes.txt", ndmin=2)
+    boxes = torch.zeros(int(rows[:, 0].max()), 4)
+    boxes[rows[:, 0].astype(int) - 1] = torch.from_numpy(rows[:, 1:5]).float()
+    return boxes
+
+
+def to_crop_coords(points, image_sizes, transform):
+    """Map pixel coordinates in the original images to coordinates in the transformed crop.
+
+    Supports the eval transforms timm builds: ``Resize(shorter side)`` followed by ``CenterCrop``.
+
+    Args:
+        points (torch.Tensor): ``[N, ..., 2]`` ``(x, y)`` coordinates, one leading row per image.
+        image_sizes (list[tuple[int, int]]): Original ``(width, height)`` of each image.
+        transform (torchvision.transforms.Compose): The eval transform applied to the images.
+
+    Returns:
+        tuple[torch.Tensor, tuple[int, int]]: Coordinates in the crop (same shape as ``points``;
+        points outside the crop fall outside ``[0, width) x [0, height)``) and the crop's
+        ``(height, width)``.
+
+    Raises:
+        ValueError: If the transform has no CenterCrop or a Resize that is not a single int.
+    """
+    steps = transform.transforms if hasattr(transform, "transforms") else [transform]
+    resize = next((t for t in steps if isinstance(t, T.Resize)), None)
+    crop = next((t for t in steps if isinstance(t, T.CenterCrop)), None)
+    if crop is None or (resize is not None and not isinstance(resize.size, int)
+                        and not (isinstance(resize.size, (list, tuple)) and len(resize.size) == 1)):
+        raise ValueError(f"Unsupported transform for coordinate mapping: {transform}")
+    crop_h, crop_w = crop.size if isinstance(crop.size, (list, tuple)) else (crop.size, crop.size)
+    sizes = torch.tensor(image_sizes, dtype=torch.float)  # [N, 2] (w, h)
+    if resize is None:
+        scale = torch.ones(len(sizes))
+    else:
+        short = resize.size if isinstance(resize.size, int) else resize.size[0]
+        scale = short / sizes.min(1).values
+    # torchvision: the longer side becomes int(short * long / short_original)
+    new = torch.where(sizes == sizes.min(1, keepdim=True).values, scale[:, None] * sizes,
+                      torch.floor(scale[:, None] * sizes))
+    offset = torch.round((new - torch.tensor([crop_w, crop_h])) / 2)  # CenterCrop's left/top
+    shape = (len(sizes),) + (1,) * (points.dim() - 2) + (2,)
+    return points * (new / sizes).view(shape) - offset.view(shape), (crop_h, crop_w)
+
+
 def build_dataset(name, train, transform, root=None):
+    """Build a dataset by name.
+
+    Args:
+        name (str): ``"cub200"`` or ``"cifar100"``.
+        train (bool): Training split if True, test split otherwise.
+        transform (callable): Image transform.
+        root (str | Path, optional): Data folder; defaults to ``DEFAULT_ROOTS[name]``.
+
+    Returns:
+        torch.utils.data.Dataset: The dataset. Both expose ``.classes`` and ``.transform``.
+
+    Raises:
+        ValueError: For an unknown dataset name.
+    """
     root = root or DEFAULT_ROOTS[name]
     if name == "cub200":
         return CUB200(root, train=train, transform=transform)
@@ -76,7 +206,20 @@ def build_dataset(name, train, transform, root=None):
 
 
 def make_loaders(name, train_transform, eval_transform, batch_size=64, num_workers=4, root=None):
-    """Return (train_loader, test_loader). Images are transformed by the model's timm transforms."""
+    """Build the training and test loaders.
+
+    Args:
+        name (str): Dataset name, see `build_dataset`.
+        train_transform (callable): Transform for training images (with augmentation).
+        eval_transform (callable): Transform for test images.
+        batch_size (int): Batch size of both loaders.
+        num_workers (int): Loader worker processes.
+        root (str | Path, optional): Data folder.
+
+    Returns:
+        tuple[DataLoader, DataLoader]: ``(train_loader, test_loader)``; the training loader
+        shuffles and drops the last incomplete batch, the test loader keeps dataset order.
+    """
     train_ds = build_dataset(name, True, train_transform, root)
     test_ds = build_dataset(name, False, eval_transform, root)
     kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=True)
