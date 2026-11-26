@@ -27,7 +27,7 @@ from timm.data import create_transform, resolve_data_config
 from torch.utils.data import DataLoader
 
 from data import build_dataset, make_loaders
-from evaluate import (class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
+from evaluate import (attention_weighted_strength, class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
                       describe_concepts, encode_dataset, fit_rules, intervention_test, linear_fidelity,
                       rule_concepts, rule_metrics, shared_signatures, summaries)
 from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
@@ -207,6 +207,14 @@ def learn_rules(args):
     perm = torch.randperm(len(targets), generator=torch.Generator().manual_seed(0))
     fit_idx, val_idx = perm[len(perm) // 5:], perm[:len(perm) // 5]
 
+    # reference: how much a linear model recovers from (non-binary) concept strengths
+    ceilings = {"linear_strength": linear_fidelity(out_train["strength"], targets, out_test["strength"], test_preds,
+                                                   n_classes)}
+    if "attention" in out_train:
+        ceilings["linear_attention_weighted"] = linear_fidelity(
+            attention_weighted_strength(out_train), targets, attention_weighted_strength(out_test), test_preds, n_classes)
+    print("linear ceilings: " + ", ".join(f"{k} {v:.3f}" for k, v in ceilings.items()) + "\n")
+
     variants = summaries(out_train, out_test)
     names = [n for n in args.summaries if n in variants]
     print_row(dict(zip(COLUMNS, COLUMNS)))
@@ -232,7 +240,7 @@ def learn_rules(args):
     print(f"\nchosen on held-out training images: {name}, sparsity {sparsity}")
     metrics = dict(classifier_accuracy=(test_preds == out_test["labels"]).float().mean().item(),
                    sae_fvu=out_test["sae_fvu"], dead_concepts=(out_train["concepts"].sum(0) == 0).sum().item(),
-                   features=name, sparsity=sparsity)
+                   features=name, sparsity=sparsity) | ceilings
     metrics |= rule_metrics(rules, s["test"], out_test["labels"], test_preds, groups)
 
     # Do the rules reflect what the classifier uses?
@@ -303,7 +311,8 @@ def parse_args(argv=None):
 
     r = sub.add_parser("rules", help="learn and evaluate rules over the concepts")
     r.add_argument("concepts", help="folder of a concept run")
-    r.add_argument("--summaries", nargs="+", default=["present", "strong_50", "strong_25", "strong_10", "extent"])
+    r.add_argument("--summaries", nargs="+",
+                   default=["present", "strong_50", "strong_25", "strong_10", "extent", "attended"])
     r.add_argument("--sparsities", nargs="+", type=float, default=[0.03, 0.1, 0.3])
     r.add_argument("--steps", type=int, default=3000, help="rule training steps")
     return p.parse_args(argv)

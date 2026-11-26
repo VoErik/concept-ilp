@@ -19,6 +19,7 @@ from model import RuleLayer, grid_of
 
 STRONG_SHARES = (0.5, 0.25, 0.1)
 EXTENT_REGIONS = (1, 4, 16)
+ATTENDED_MASS = 0.5  # attended regions: the fewest regions holding this share of the classifier's attention
 
 
 # --------------------------------------------------------------------------------------------
@@ -43,11 +44,14 @@ def encode_dataset(classifier, sae, site, loader, device):
         dict: ``logits`` ``[N, classes]``; ``labels`` ``[N]``; ``concepts`` ``[N, n_concepts]``
         binary (patch site: on in some region); ``strength`` ``[N, n_concepts]`` (patch site:
         strongest region); patch site only: ``patch_idx`` / ``patch_val`` ``[N, R, k]`` (each
-        region's active concepts and activations) and ``grid`` ``(rows, cols)``; ``sae_fvu``
-        (share of the activations' variance the SAE fails to reconstruct).
+        region's active concepts and activations), ``attention`` ``[N, R]`` (how much the
+        classifier reads each region, see `Classifier.region_weights`) and ``grid``
+        ``(rows, cols)``; ``sae_fvu`` (share of the activations' variance the SAE fails to
+        reconstruct).
     """
     classifier.eval()
-    out = {key: [] for key in ["logits", "labels", "concepts", "strength", "patch_idx", "patch_val"]}
+    keys = ["logits", "labels", "concepts", "strength", "patch_idx", "patch_val", "attention"]
+    out = {key: [] for key in keys}
     sse = total_sq = count = 0.0
     total = 0
     for x, y in loader:
@@ -61,6 +65,7 @@ def encode_dataset(classifier, sae, site, loader, device):
             val, idx = z.topk(sae.k, dim=-1)
             out["patch_idx"].append(idx.int().cpu())
             out["patch_val"].append(val.half().cpu())
+            out["attention"].append(classifier.region_weights(acts, ctx).half().cpu())
             out["grid"] = grid_of(ctx)
         else:
             out["concepts"].append((z > 0).float().cpu())
@@ -90,6 +95,44 @@ def region_counts(out):
     return counts
 
 
+def attended_regions(out, mass=ATTENDED_MASS):
+    """The regions the classifier reads most: per image, the fewest regions holding ``mass`` of its attention.
+
+    Regions tied with the last selected one are included, so with uniform weights (CNNs, whose
+    head averages all cells) every region counts as attended.
+
+    Args:
+        out (dict): Patch-site `encode_dataset` output.
+        mass (float): Share of the image's total region weight the attended regions must hold.
+
+    Returns:
+        torch.Tensor: ``[N, R]`` bool.
+    """
+    weights = out["attention"].float()
+    sorted_w = weights.sort(-1, descending=True).values
+    before = sorted_w.cumsum(-1) - sorted_w  # weight of the regions ranked above
+    last = (before < mass * weights.sum(-1, keepdim=True)).sum(-1, keepdim=True) - 1
+    return weights >= sorted_w.gather(-1, last)
+
+
+def attention_weighted_strength(out):
+    """Concept strength summed over regions, weighted by the classifier's attention: ``[N, n_concepts]``."""
+    n = len(out["patch_idx"])
+    weighted = out["patch_val"].float() * out["attention"].float()[..., None]
+    strength = torch.zeros(n, out["concepts"].shape[1])
+    strength.scatter_add_(1, out["patch_idx"].reshape(n, -1).long(), weighted.reshape(n, -1))
+    return strength
+
+
+def attended_concepts(out, mass=ATTENDED_MASS):
+    """``[N, n_concepts]`` binary: concept on in at least one attended region (see `attended_regions`)."""
+    n = len(out["patch_idx"])
+    on = (out["patch_val"] > 0) & attended_regions(out, mass)[..., None]
+    result = torch.zeros(n, out["concepts"].shape[1])
+    result.scatter_add_(1, out["patch_idx"].reshape(n, -1).long(), on.reshape(n, -1).float())
+    return (result > 0).float()
+
+
 def summaries(out_train, out_test):
     """Per-image binary features built from the concepts, in several variants.
 
@@ -99,6 +142,8 @@ def summaries(out_train, out_test):
       concepts selective. Atom ``strong(c12)``.
     * ``extent`` (patch site): concept on in at least 1 / 4 / 16 regions. Atom ``regions(c12, 4)``
       ("in at least 4 regions").
+    * ``attended`` (patch site): concept on in a region the classifier reads most (see
+      `attended_regions`). Atom ``has(R12, c12), attended(R12)``.
 
     Args:
         out_train (dict): `encode_dataset` output on the training images.
@@ -125,6 +170,8 @@ def summaries(out_train, out_test):
             test=torch.cat([(counts_test >= n).float() for n in EXTENT_REGIONS], 1),
             concept=concepts.repeat(len(EXTENT_REGIONS)),
             atoms=[f"regions(c{c}, {n})" for n in EXTENT_REGIONS for c in range(m)])
+        result["attended"] = dict(train=attended_concepts(out_train), test=attended_concepts(out_test),
+                                  concept=concepts, atoms=[f"has(R{c}, c{c}), attended(R{c})" for c in range(m)])
     return result
 
 
@@ -311,7 +358,7 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
     activations at the concept site are edited and the rest of the classifier is run:
 
     * necessity: remove the rule's concepts (subtract their SAE contributions, everywhere they are
-      on). Does the classifier change its decision?
+      on). Does the classifier change its decision, and how much probability does its class lose?
     * sufficiency: keep only the rule's concepts (plus the SAE's bias). Does it keep its decision?
 
     Both are compared with as many random concepts that are active in the same image, and
@@ -331,14 +378,17 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
 
     Returns:
         dict[str, float]: ``necessity``, ``necessity_random``, ``sufficiency``,
-        ``sufficiency_random``, ``sufficiency_all`` (shares of tested images) and
-        ``tested_images``.
+        ``sufficiency_random``, ``sufficiency_all`` (shares of tested images); ``prob_drop`` /
+        ``prob_drop_random``: mean drop of the classifier's probability for its class when the
+        rule's / random concepts are removed (graded necessity, informative even when the
+        decision does not flip); and ``tested_images``.
     """
     classifier.eval()
     model_preds = out["logits"].argmax(-1)
     selected = fired & (rule_preds == model_preds)
     g = torch.Generator().manual_seed(seed)
-    keys = ["necessity", "necessity_random", "sufficiency", "sufficiency_random", "sufficiency_all"]
+    keys = ["necessity", "necessity_random", "sufficiency", "sufficiency_random", "sufficiency_all",
+            "prob_drop", "prob_drop_random"]
     hits, n, start = dict.fromkeys(keys, 0), 0, 0
     for x, _ in loader:
         local = selected[start:start + len(x)].nonzero().flatten()  # selected images in this batch
@@ -358,8 +408,12 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
             rand[i, pick.to(device)] = True
         part = lambda mask: (z * (mask[:, None] if z.dim() == 3 else mask)) @ sae.dec.weight.T
         keeps = lambda a: classifier.finish(a, ctx, site).argmax(-1) == target
-        hits["necessity"] += (~keeps(acts - part(rule.float()))).sum().item()
-        hits["necessity_random"] += (~keeps(acts - part(rand.float()))).sum().item()
+        prob = lambda a: classifier.finish(a, ctx, site).softmax(-1).gather(1, target[:, None])[:, 0]
+        p_before = prob(acts)
+        for suffix, mask in [("", rule), ("_random", rand)]:
+            edited = acts - part(mask.float())
+            hits["necessity" + suffix] += (~keeps(edited)).sum().item()
+            hits["prob_drop" + suffix] += (p_before - prob(edited)).sum().item()
         hits["sufficiency"] += keeps(part(rule.float()) + sae.dec.bias).sum().item()
         hits["sufficiency_random"] += keeps(part(rand.float()) + sae.dec.bias).sum().item()
         hits["sufficiency_all"] += keeps(sae.dec(z)).sum().item()
