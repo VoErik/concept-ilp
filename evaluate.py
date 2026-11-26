@@ -119,6 +119,54 @@ def patch_map(out, concept):
     return ((out["patch_idx"] == concept) * out["patch_val"].float()).sum(-1)
 
 
+def region_counts(out):
+    """In how many regions each concept is on, per image.
+
+    Args:
+        out (dict): Patch-level output of `predict`.
+
+    Returns:
+        torch.Tensor: ``[N, n_concepts]`` region counts.
+    """
+    n = len(out["patch_idx"])
+    counts = torch.zeros(n, out["concepts"].shape[1])
+    counts.scatter_add_(1, out["patch_idx"].reshape(n, -1).long(), (out["patch_val"].reshape(n, -1) > 0).float())
+    return counts
+
+
+def strong_presence(strength_train, strength, share):
+    """Binary concepts that count only strong activations.
+
+    Each concept gets its own threshold: the activation exceeded in ``share`` of the training
+    images. A concept that is on almost everywhere (e.g. a generic texture) then only counts where
+    it is unusually strong, which makes every concept selective.
+
+    Args:
+        strength_train (torch.Tensor): ``[N_train, n_concepts]`` concept strengths (`predict`'s
+            ``z``) on the training images, to set the thresholds.
+        strength (torch.Tensor): ``[N, n_concepts]`` strengths to binarize.
+        share (float): Largest share of training images in which a concept may count as present.
+
+    Returns:
+        torch.Tensor: ``[N, n_concepts]`` binary concepts.
+    """
+    threshold = torch.quantile(strength_train.float(), 1 - share, dim=0).clamp(min=1e-6)
+    return (strength.float() > threshold).float()
+
+
+def extent_concepts(counts, min_regions=(1, 4, 16)):
+    """Binary "concept on in at least n regions" features, for several n.
+
+    Args:
+        counts (torch.Tensor): ``[N, n_concepts]`` from `region_counts`.
+        min_regions (Sequence[int]): The values of n.
+
+    Returns:
+        torch.Tensor: ``[N, len(min_regions) * n_concepts]``; block i holds ``counts >= min_regions[i]``.
+    """
+    return torch.cat([(counts >= n).float() for n in min_regions], 1)
+
+
 # --------------------------------------------------------------------------------------------
 # Rule and concept metrics
 # --------------------------------------------------------------------------------------------
@@ -275,9 +323,11 @@ def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
         float: Share of test images where the linear model agrees with the classifier.
     """
     torch.manual_seed(seed)
-    lin = _fit(torch.nn.Linear(x_train.shape[1], n_classes), x_train.float(), targets)
+    mean, std = x_train.float().mean(0), x_train.float().std(0).clamp(min=1e-6)  # standardize inputs
+    scale = lambda x: (x.float() - mean) / std
+    lin = _fit(torch.nn.Linear(x_train.shape[1], n_classes), scale(x_train), targets)
     with torch.no_grad():
-        return (lin(x_test.float()).argmax(-1) == test_targets).float().mean().item()
+        return (lin(scale(x_test)).argmax(-1) == test_targets).float().mean().item()
 
 
 def linear_bounds(out_train, out_test):

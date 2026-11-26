@@ -49,6 +49,10 @@ then writes `model.pt`, `metrics.json` and `rules.pl` (plus `attribute_rules.pl`
 - `--img-size 518`
 - `--lr-backbone 1e-5`: fine-tune the backbone (default `0` = frozen)
 - `--concepts image`: image-level concepts instead of patch-level ones
+- `--pool mean`: the classifier head uses the mean of the region features instead of the
+  backbone's own pooling, so its decision is a sum of per-region contributions, the same regions
+  the patch concepts describe. This only matters for ViTs (default: the CLS token); CNNs already
+  average their feature-map cells.
 - `--n-concepts 1024 --k 8`: SAE size and active concepts per input vector (default k: 8 per
   region at patch level, 32 per image at image level)
 - `--rules-per-class 1`, `--rule-sparsity 0.3` (penalty on rule length), `--negation`
@@ -56,26 +60,20 @@ then writes `model.pt`, `metrics.json` and `rules.pl` (plus `attribute_rules.pl`
 
 To inspect a run, set `RUN` in `sandbox.ipynb` to its `model.pt`.
 
-To try rule settings without retraining (rules depend only on the concepts and the classifier's
-predictions):
+To try rule settings without retraining (rules depend only on the per-image concepts and the
+classifier's predictions):
 
 ```bash
 uv run sweep_rules.py runs/cub/model.pt
 ```
 
-It refits the rules for merge threshold x rules per class (1 or 2) x sparsity.
-
-- Merging ORs interchangeable concepts into one, `g :- c15.  g :- c427.`: concepts that fire on
-  the same species but rarely on the same image (e.g. the same marking seen from two angles).
-  Every pair in a group must satisfy both, so concepts that fire together are never merged.
-  `linear_ceiling` shows how much information merging removes; `largest` is the biggest group.
-- `top_freq`, `n_stable`, `shared` describe how consistently species show their concepts: how
-  often a species' most common concept is on (median over species), how many concepts are on in
-  at least 80% of its images, and the share of species whose stable concepts are also common in
-  another species. Low `top_freq` means species have variants (merging or 2 rules per class
-  should help); high `shared` means similar species share their concepts.
-
-On CUB the sweep also refits the human-attribute baseline at each sparsity.
+It refits one rule per class at several sparsities for different per-image concept summaries:
+`present` (on anywhere, as in training), `strong 50% / 25% / 10%` (on only where stronger than a
+per-concept threshold exceeded in at most that share of training images, which makes generic
+concepts selective) and, at patch level, `extent` ("on in at least 1 / 4 / 16 regions"). For each
+it reports the number of features on per image, `shared` (share of species whose stable features
+are also common in another species), the linear ceiling, the training-set fidelity (low means the
+rule learner underfits) and the test metrics. On CUB it also fits the human-attribute baseline.
 
 ## Metrics
 
