@@ -1,20 +1,23 @@
-"""Explain a trained classifier with concepts and rules, in three stages.
+"""Explain a trained classifier with concepts and rules, in stages.
 
 1. ``classifier``: train the model to explain (a timm backbone with a new linear head).
 2. ``concepts``: cache the classifier's activations at a concept site, train a TopK SAE on them,
    and store compact concept outputs for the training and test images.
-3. ``rules``: learn one rule per class over the concepts that reproduces the classifier's
+3. ``rules``: learn rules per class over the concepts that reproduce the classifier's
    predictions (several feature variants and sparsities, chosen on held-out training images),
    then evaluate the chosen rules: fidelity, causal tests and, on CUB, where concepts fire.
+4. ``ilp`` (optional, patch site): learn first-order rules over regions with Popper for one
+   group of similar classes (see `ilp`).
 
 Usage::
 
-    uv run main.py classifier --dataset cub200 --out runs/vit
+    uv run main.py classifier --dataset cub200 --out runs/vit         # --subset Gull Tern: only these groups
     uv run main.py concepts runs/vit --site patch --k 8 --out runs/vit/patch_k8
     uv run main.py rules runs/vit/patch_k8
+    uv run main.py ilp runs/vit/patch_k8 --group Gull
 
 Each stage reads the previous stage's folder and writes its own: ``classifier.pt``; ``sae.pt``
-and ``outputs.pt``; ``rules.pt``, ``rules.pl`` and ``metrics.json``.
+and ``outputs.pt``; ``rules.pt``, ``rules.pl`` and ``metrics.json``; ``ilp_<group>/``.
 """
 
 import argparse
@@ -26,8 +29,8 @@ import torch.nn.functional as F
 from timm.data import create_transform, resolve_data_config
 from torch.utils.data import DataLoader
 
-from data import build_dataset, make_loaders
-from evaluate import (attention_weighted_strength, class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
+from data import DEFAULT_ROOTS, build_dataset, make_loaders, subset_classes
+from evaluate import (attended_concepts, attention_weighted_strength, class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
                       describe_concepts, encode_dataset, fit_rules, intervention_test, linear_fidelity,
                       rule_concepts, rule_metrics, shared_signatures, summaries)
 from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
@@ -43,6 +46,11 @@ COLUMNS = ["features", "n", "per_image", "shared", "linear", "rules/class", "spa
 def print_row(row):
     """Print one row of the rule sweep (a dict with the `COLUMNS` keys), aligned to the header."""
     print("  ".join((f"{row[c]:.3f}" if isinstance(row[c], float) else str(row[c])).rjust(len(c)) for c in COLUMNS))
+
+
+def n_classes(args):
+    """Number of classes of the classifier's task (a class subset if ``args.classes`` is set)."""
+    return len(args.classes) if getattr(args, "classes", None) else NUM_CLASSES[args.dataset]
 
 
 def device():
@@ -68,7 +76,7 @@ def load_classifier(model_dir, dev=None):
     """
     ckpt = torch.load(Path(model_dir) / "classifier.pt", map_location="cpu")
     args = argparse.Namespace(**ckpt["args"])
-    classifier = Classifier(args.backbone, NUM_CLASSES[args.dataset], args.img_size, pretrained=False)
+    classifier = Classifier(args.backbone, n_classes(args), args.img_size, pretrained=False)
     classifier.load_state_dict(ckpt["state"])
     return args, classifier.to(dev or device()).eval(), make_data(args, classifier)
 
@@ -76,10 +84,11 @@ def load_classifier(model_dir, dev=None):
 def make_data(args, classifier):
     """Loaders for the classifier's dataset with its own transforms (see `load_classifier`)."""
     cfg = resolve_data_config({"input_size": (3, args.img_size, args.img_size)}, model=classifier.net)
+    classes = getattr(args, "classes", None)
     train_loader, test_loader = make_loaders(args.dataset, create_transform(**cfg, is_training=True),
                                              create_transform(**cfg), args.batch_size, args.num_workers,
-                                             args.data_root)
-    train_eval = build_dataset(args.dataset, True, create_transform(**cfg), args.data_root)
+                                             args.data_root, classes)
+    train_eval = build_dataset(args.dataset, True, create_transform(**cfg), args.data_root, classes)
     return dict(cfg=cfg, train_loader=train_loader, test_loader=test_loader, train_eval=train_eval)
 
 
@@ -117,7 +126,10 @@ def load_rules(concept_dir):
 def train_classifier(args):
     """Stage 1: train the classifier's head (and optionally the backbone) and save it."""
     dev = device()
-    classifier = Classifier(args.backbone, NUM_CLASSES[args.dataset], args.img_size, not args.no_pretrained).to(dev)
+    args.classes = subset_classes(args.data_root or DEFAULT_ROOTS[args.dataset], args.subset) if args.subset else None
+    if args.subset:
+        print(f"class subset: {len(args.classes)} classes ({', '.join(args.classes)})")
+    classifier = Classifier(args.backbone, n_classes(args), args.img_size, not args.no_pretrained).to(dev)
     data = make_data(args, classifier)
     head = list(classifier.net.get_classifier().parameters())
     head_ids = {id(p) for p in head}
@@ -285,20 +297,22 @@ def learn_rules(args):
     m = out_train["concepts"].shape[1]
     concept_mask = rule_concepts(rules, s["concept"], m)  # [rules, concepts]
     rule_preds, fired, winning = rules.predict(s["test"])
-    metrics |= intervention_test(classifier, sae, cargs.site, data["test_loader"], out_test, concept_mask,
-                                 rule_preds, fired, winning, dev)
+    metrics |= intervention_test(classifier, sae, cargs.site, data["test_loader"], out_test, concept_mask[winning],
+                                 fired & (rule_preds == test_preds), dev)
     if cargs.site == "image":
         class_mask = concept_mask.view(n_classes, rules.rules_per_class, -1).any(1)
         metrics |= contribution_alignment(classifier, sae, out_test, class_mask)
 
     # CUB: where concepts fire, and the same rule learner on human attributes
-    is_cub = hasattr(test_ds, "ids")
+    is_cub = hasattr(test_ds, "ids")  # CUB annotations are evaluated if the files are there
+    has_parts = is_cub and (test_ds.root / "parts" / "part_locs.txt").exists()
+    has_attributes = is_cub and (test_ds.root / "attributes" / "image_attribute_labels.txt").exists()
     parts = None
-    if is_cub and cargs.site == "patch":
+    if has_parts and cargs.site == "patch":
         part_metrics, parts = cub_part_eval(out_test, cub_regions(test_ds, out_test["grid"]), concept_mask.any(0))
         metrics |= part_metrics
     descriptions = describe_concepts(out_test, classes, parts) if classes else None
-    if is_cub:
+    if has_attributes:
         attr_train, attr_test, _ = cub_attributes(data["train_eval"], test_ds)
         attr_rules = fit_rules(attr_train[fit_idx], targets[fit_idx], n_classes, sparsity, args.steps, device=dev)
         metrics |= {f"attr_{k}": v for k, v in rule_metrics(attr_rules, attr_test, out_test["labels"], test_preds,
@@ -315,6 +329,94 @@ def learn_rules(args):
     print(f"wrote {len(lines)} rules to {out_dir / 'rules.pl'}")
 
 
+def learn_ilp(args):
+    """Stage 4: learn first-order rules over regions with Popper for one group of classes.
+
+    Works within the classifier's decisions on the group: training images it assigns to a group
+    class are the examples (positives: that class; negatives: the group's other classes), and test
+    images it assigns to a group class are evaluated. A propositional baseline (the rule layer on
+    the same concepts, "on in an attended region") is fit to the same examples.
+    """
+    import ilp
+
+    cargs, classifier, sae, data, outputs = load_concepts(args.concepts)
+    if cargs.site != "patch":
+        raise SystemExit("the ilp stage needs a patch-site concept run")
+    dev = next(classifier.parameters()).device
+    out_train, out_test = outputs["train"], outputs["test"]
+    classes = data["test_loader"].dataset.classes
+    members = [k for k, name in enumerate(classes) if name.split()[-1].lower() == args.group.lower()]
+    if len(members) < 2:
+        raise SystemExit(f"group {args.group!r} has {len(members)} classes; need at least 2")
+    train_preds, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
+    tr = torch.isin(train_preds, torch.tensor(members)).nonzero().flatten().tolist()
+    te = torch.isin(test_preds, torch.tensor(members)).nonzero().flatten().tolist()
+    concepts = ilp.select_concepts(attended_concepts(out_train)[tr], train_preds[tr], members, args.concepts_per_class)
+    print(f"group {args.group}: {len(members)} classes, {len(tr)} training / {len(te)} test images assigned to it, "
+          f"{len(concepts)} concepts")
+    regions_train, regions_test = ilp.image_regions(out_train, concepts), ilp.image_regions(out_test, concepts)
+    cols = out_train["grid"][1]
+    out_dir = Path(args.concepts) / f"ilp_{args.group.lower()}"
+    slug = lambda name: "".join(ch if ch.isalnum() else "_" for ch in name.lower())
+
+    programs, precision, lines = {}, {}, []
+    for k in members:
+        pos = [i for i in tr if train_preds[i] == k]
+        neg = [i for i in tr if train_preds[i] != k]
+        task = out_dir / "tasks" / slug(classes[k])
+        ilp.write_task(task, regions_train, pos, neg, concepts, cols, args.relations)
+        programs[k] = ilp.run_popper(task, args.timeout, args.max_vars, args.max_body, args.max_rules)
+        fires = [i for i in tr if ilp.program_fires(programs[k], regions_train[i], cols) is not None]
+        precision[k] = sum(train_preds[i] == k for i in fires) / max(len(fires), 1)
+        lines += ilp.format_program(programs[k], slug(classes[k]))
+        print(f"{classes[k]}: {len(programs[k])} clauses, training precision {precision[k]:.2f}, "
+              f"recall {sum(train_preds[i] == k for i in fires) / max(len(pos), 1):.2f}")
+
+    # Evaluate on the test images the classifier assigns to the group
+    m = out_test["concepts"].shape[1]
+    image_concepts = torch.zeros(len(test_preds), m, dtype=torch.bool)
+    selected = torch.zeros(len(test_preds), dtype=torch.bool)
+    covered = agree = n_firing = 0
+    for i in te:
+        firing = {k: c for k in members if (c := ilp.program_fires(programs[k], regions_test[i], cols)) is not None}
+        if not firing:
+            continue
+        covered += 1
+        n_firing += len(firing)
+        pred = max(firing, key=precision.get)  # several fire: the most precise program decides
+        if pred == test_preds[i]:
+            agree += 1
+            selected[i] = True
+            for p, _ in programs[pred][firing[pred]]:
+                if p.startswith("c") and p[1:].isdigit():
+                    image_concepts[i, int(p[1:])] = True
+    n = len(te)
+    lengths = [len(c) for prog in programs.values() for c in prog]
+    metrics = dict(group=args.group, classes=len(members), concepts=len(concepts), test_images=n,
+                   ilp_fidelity=agree / max(n, 1), ilp_coverage=covered / max(n, 1),
+                   ilp_fidelity_fired=agree / max(covered, 1), ilp_ambiguity=n_firing / max(covered, 1),
+                   ilp_clauses=len(lengths), ilp_mean_clause_len=sum(lengths) / max(len(lengths), 1))
+    metrics |= {f"ilp_{k}": v for k, v in intervention_test(
+        classifier, sae, cargs.site, data["test_loader"], out_test, image_concepts, selected, dev).items()}
+
+    # Baseline: the propositional rule layer on the same concepts and examples
+    local = {k: j for j, k in enumerate(members)}
+    to_local = lambda preds, idx: torch.tensor([local[int(preds[i])] for i in idx])
+    f_train, f_test = ilp.group_features(out_train, concepts), ilp.group_features(out_test, concepts)
+    rules = fit_rules(f_train[tr], to_local(train_preds, tr), len(members), args.sparsity, args.steps, device=dev)
+    base = rule_metrics(rules, f_test[te], to_local(test_preds, te), to_local(test_preds, te))
+    rule_preds, fired, _ = rules.predict(f_test[te])
+    base["fidelity_strict"] = (fired & (rule_preds == to_local(test_preds, te))).float().mean().item()
+    metrics |= {f"propositional_{k}": v for k, v in base.items() if k in
+                ("fidelity", "fidelity_strict", "fidelity_fired", "coverage", "ambiguity", "mean_rule_len")}
+
+    for key, value in metrics.items():
+        print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")
+    (out_dir / "programs.pl").write_text("\n".join(lines) + "\n")
+    (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts}, indent=2))
+    print(f"wrote {len(lines)} clauses to {out_dir / 'programs.pl'}")
+
+
 # --------------------------------------------------------------------------------------------
 # Command line
 # --------------------------------------------------------------------------------------------
@@ -329,6 +431,8 @@ def parse_args(argv=None):
     c.add_argument("--data-root", default=None)
     c.add_argument("--backbone", default="vit_small_patch14_dinov2.lvd142m", help="any timm model name")
     c.add_argument("--img-size", type=int, default=224)
+    c.add_argument("--subset", nargs="+", default=None,
+                   help="CUB only: keep the classes of these groups (last name word, e.g. Gull Tern Warbler)")
     c.add_argument("--no-pretrained", action="store_true")
     c.add_argument("--epochs", type=int, default=30)
     c.add_argument("--lr", type=float, default=1e-3, help="head learning rate")
@@ -364,13 +468,26 @@ def parse_args(argv=None):
                    help="with several rules per class: drop rules whose firings are mostly other classes")
     r.add_argument("--min-coverage", type=float, default=0.25,
                    help="choose among settings whose rules fully fire on at least this share of held-out images")
+
+    i = sub.add_parser("ilp", help="learn first-order rules over regions with Popper for one class group")
+    i.add_argument("concepts", help="folder of a patch-site concept run")
+    i.add_argument("--group", default="Gull", help="class group (last word of the class names)")
+    i.add_argument("--concepts-per-class", type=int, default=5, help="concepts selected per class of the group")
+    i.add_argument("--relations", nargs="*", default=["adjacent", "above"], help="region relations (none: no relations)")
+    i.add_argument("--timeout", type=int, default=120, help="Popper search time per class (seconds)")
+    i.add_argument("--max-vars", type=int, default=5)
+    i.add_argument("--max-body", type=int, default=6)
+    i.add_argument("--max-rules", type=int, default=2, help="clauses per program")
+    i.add_argument("--sparsity", type=float, default=0.1, help="propositional baseline's rule-length penalty")
+    i.add_argument("--steps", type=int, default=6000, help="propositional baseline's training steps")
     return p.parse_args(argv)
 
 
 def main(argv=None):
     """Run the stage given on the command line."""
     args = parse_args(argv)
-    {"classifier": train_classifier, "concepts": train_concepts, "rules": learn_rules}[args.stage](args)
+    stages = {"classifier": train_classifier, "concepts": train_concepts, "rules": learn_rules, "ilp": learn_ilp}
+    stages[args.stage](args)
 
 
 if __name__ == "__main__":

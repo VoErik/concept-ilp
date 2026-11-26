@@ -33,13 +33,15 @@ class CUB200(Dataset):
         transform (callable | None): Applied to each PIL image.
     """
 
-    def __init__(self, root, train=True, transform=None):
+    def __init__(self, root, train=True, transform=None, classes=None):
         """Read the split and label files.
 
         Args:
             root (str | Path): Path to the ``CUB_200_2011`` folder.
             train (bool): Load the training split if True, otherwise the test split.
             transform (callable, optional): Image transform, e.g. a timm eval transform.
+            classes (list[str], optional): Keep only these classes (readable names, see
+                `cub_class_names`), relabeled 0.. in the given order.
         """
         self.root = root = Path(root)
         read = lambda f, cols: pd.read_csv(root / f, sep=r"\s+", names=cols)
@@ -49,13 +51,15 @@ class CUB200(Dataset):
             .merge(read("train_test_split.txt", ["id", "is_train"]), on="id")
         )
         df = df[df["is_train"] == int(train)]
+        names = cub_class_names(root)
+        if classes is not None:
+            label = {names.index(c) + 1: i for i, c in enumerate(classes)}
+            df = df[df["label"].isin(label)].assign(label=lambda d: d["label"].map(label) + 1)
+            names = list(classes)
         self.ids = df["id"].tolist()
         self.paths = [root / "images" / p for p in df["path"]]
         self.targets = (df["label"] - 1).tolist()
-        self.classes = [
-            name.split(".", 1)[-1].replace("_", " ")
-            for name in read("classes.txt", ["label", "name"]).sort_values("label")["name"]
-        ]
+        self.classes = names
         self.transform = transform
 
     def __len__(self):
@@ -76,6 +80,18 @@ class CUB200(Dataset):
             with Image.open(path) as img:
                 sizes.append(img.size)
         return sizes
+
+
+def cub_class_names(root):
+    """CUB's 200 readable class names (e.g. ``"Black footed Albatross"``), in label order."""
+    df = pd.read_csv(Path(root) / "classes.txt", sep=r"\s+", names=["label", "name"]).sort_values("label")
+    return [name.split(".", 1)[-1].replace("_", " ") for name in df["name"]]
+
+
+def subset_classes(root, groups):
+    """CUB classes whose last name word is one of ``groups`` (e.g. ``["Gull", "Tern"]``), in label order."""
+    wanted = {g.lower() for g in groups}
+    return [c for c in cub_class_names(root) if c.split()[-1].lower() in wanted]
 
 
 def load_cub_attributes(root):
@@ -182,7 +198,7 @@ def to_crop_coords(points, image_sizes, transform):
     return points * (new / sizes).view(shape) - offset.view(shape), (crop_h, crop_w)
 
 
-def build_dataset(name, train, transform, root=None):
+def build_dataset(name, train, transform, root=None, classes=None):
     """Build a dataset by name.
 
     Args:
@@ -190,22 +206,25 @@ def build_dataset(name, train, transform, root=None):
         train (bool): Training split if True, test split otherwise.
         transform (callable): Image transform.
         root (str | Path, optional): Data folder; defaults to ``DEFAULT_ROOTS[name]``.
+        classes (list[str], optional): CUB only: keep only these classes (see `CUB200`).
 
     Returns:
         torch.utils.data.Dataset: The dataset. Both expose ``.classes`` and ``.transform``.
 
     Raises:
-        ValueError: For an unknown dataset name.
+        ValueError: For an unknown dataset name, or a class subset of CIFAR-100.
     """
     root = root or DEFAULT_ROOTS[name]
     if name == "cub200":
-        return CUB200(root, train=train, transform=transform)
+        return CUB200(root, train=train, transform=transform, classes=classes)
+    if classes is not None:
+        raise ValueError("class subsets are only supported for cub200")
     if name == "cifar100":
         return CIFAR100(root, train=train, transform=transform, download=True)
     raise ValueError(f"Unknown dataset {name!r}, expected one of {list(DEFAULT_ROOTS)}")
 
 
-def make_loaders(name, train_transform, eval_transform, batch_size=64, num_workers=4, root=None):
+def make_loaders(name, train_transform, eval_transform, batch_size=64, num_workers=4, root=None, classes=None):
     """Build the training and test loaders.
 
     Args:
@@ -215,13 +234,14 @@ def make_loaders(name, train_transform, eval_transform, batch_size=64, num_worke
         batch_size (int): Batch size of both loaders.
         num_workers (int): Loader worker processes.
         root (str | Path, optional): Data folder.
+        classes (list[str], optional): CUB only: keep only these classes.
 
     Returns:
         tuple[DataLoader, DataLoader]: ``(train_loader, test_loader)``; the training loader
         shuffles and drops the last incomplete batch, the test loader keeps dataset order.
     """
-    train_ds = build_dataset(name, True, train_transform, root)
-    test_ds = build_dataset(name, False, eval_transform, root)
+    train_ds = build_dataset(name, True, train_transform, root, classes)
+    test_ds = build_dataset(name, False, eval_transform, root, classes)
     kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=True)
     return (
         DataLoader(train_ds, shuffle=True, drop_last=True, **kwargs),

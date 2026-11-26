@@ -18,7 +18,11 @@ Explain a trained image classifier with unsupervised concepts and rules, in thre
 uv run main.py classifier --dataset cub200 --data-root /path/to/CUB_200_2011 --out runs/vit
 uv run main.py concepts runs/vit --site patch --k 8 --out runs/vit/patch_k8
 uv run main.py rules runs/vit/patch_k8
+uv run main.py ilp runs/vit/patch_k8 --group Gull       # optional, see below
 ```
+
+`--subset Gull Tern` in the `classifier` stage restricts CUB to these groups (last word of the
+class names), e.g. to show the method on a smaller problem first.
 
 Each stage writes to its own folder: `classifier.pt`; `sae.pt` and `outputs.pt` (compact concept
 outputs for the training and test images); `rules.pt`, `rules.pl` and `metrics.json`.
@@ -30,7 +34,8 @@ Google-style docstrings; `main.py -h` and `main.py <stage> -h` list all options.
 - `data.py`: CUB-200-2011 and CIFAR-100, CUB annotation loaders
 - `model.py`: classifier with `split` / `finish` at the concept sites, TopK SAE, rule layer
 - `evaluate.py`: concept outputs, feature variants, rule learning and all metrics
-- `main.py`: the three stages
+- `main.py`: the stages
+- `ilp.py`: Popper tasks, facts over regions and evaluation of the learned programs
 - `viz.py`: plots for data, predictions, concepts and explanations
 
 ## How the rules are chosen
@@ -92,3 +97,27 @@ CUB, patch site (part keypoints and bird boxes, evaluation only):
 Concept descriptions in `rules.pl` say where a concept fires (patch site, CUB) and which classes it
 fires on most. They deliberately avoid attribute names: matching concepts to attributes by
 co-occurrence named sea backgrounds after seabird bills.
+
+## Stage 4: first-order rules with Popper
+
+`main.py ilp` learns, for one group of similar classes (e.g. the gulls), a Prolog program per
+class with [Popper](https://github.com/logic-and-learning-lab/Popper). Each image becomes facts
+over its attended regions that hold one of a few concepts selected to tell the group's classes
+apart, plus relations between regions:
+
+```prolog
+region(i12, r12_40).  c507(r12_40).  adjacent(r12_40, r12_41).  above(r12_40, r12_73).
+```
+
+Positives are the training images the classifier assigns to the class, negatives those it assigns
+to the group's other classes. Learned programs look like
+`western_gull(I) :- region(I, A), c507(A), region(I, B), c12(B), above(A, B).` They are evaluated
+on the test images the classifier assigns to the group (`ilp_fidelity` counts images where no
+program fires as wrong; `ilp_fidelity_fired`, `ilp_coverage`, causal tests as above) and compared
+with the propositional rule layer on the same concepts (`propositional_*`). `--relations` without
+values drops the relations, to measure what they add. Output: `ilp_<group>/programs.pl`,
+`metrics.json` and the Popper task folders.
+
+Popper is an optional dependency: `uv sync --extra ilp`. Its Prolog bridge needs SWI-Prolog
+9.1.12 or newer (e.g. `conda install -c conda-forge swi-prolog`, or the `ppa:swi-prolog/stable`
+packages on Ubuntu) on the `PATH` when installing and running.
