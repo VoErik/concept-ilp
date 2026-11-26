@@ -169,33 +169,42 @@ class TopKSAE(nn.Module):
 
 
 class RuleLayer(nn.Module):
-    """One rule per class: a conjunction of binary features, learned as a soft relaxation.
+    """Rules per class in disjunctive normal form: ``class <- rule_1 OR ... OR rule_R``.
 
-    Feature j is in class k's rule with soft weight ``w = sigmoid(theta[k, j])``. The soft
-    conjunction ``prod_j (1 - w_j * (1 - f_j))`` has, for binary features f, the log
-    ``-(1 - f) @ softplus(theta)``. After training, feature j is in the rule iff ``theta > 0``,
-    which gives crisp rules.
+    Each rule is a conjunction of binary features, learned as a soft relaxation: feature j is in
+    rule r with soft weight ``w = sigmoid(theta[r, j])``. The soft conjunction
+    ``prod_j (1 - w_j * (1 - f_j))`` has, for binary features f, the log
+    ``-(1 - f) @ softplus(theta)``; the OR over a class's rules is a logsumexp. After training,
+    feature j is in rule r iff ``theta > 0``, which gives crisp rules. Rule r belongs to class
+    ``r // rules_per_class``.
 
     Attributes:
-        theta (nn.Parameter): ``[classes, features]`` membership logits.
+        rules_per_class (int): Rules (disjuncts) per class.
+        theta (nn.Parameter): ``[classes * rules_per_class, features]`` membership logits.
     """
 
-    def __init__(self, n_features, n_classes):
+    def __init__(self, n_features, n_classes, rules_per_class=1):
         """Initialize all memberships small (``w`` around 0.12), i.e. nearly empty rules.
 
         Args:
             n_features (int): Number of binary input features.
             n_classes (int): Number of classes.
+            rules_per_class (int): Rules (disjuncts) per class.
         """
         super().__init__()
-        self.theta = nn.Parameter(torch.randn(n_classes, n_features) * 0.5 - 2.0)
+        self.rules_per_class = rules_per_class
+        self.theta = nn.Parameter(torch.randn(n_classes * rules_per_class, n_features) * 0.5 - 2.0)
+
+    def _per_class(self, scores):
+        """Reshape per-rule scores ``[B, rules]`` to ``[B, classes, rules_per_class]``."""
+        return scores.view(len(scores), -1, self.rules_per_class)
 
     def forward(self, f):
-        """Soft class scores (log-probability that each class's rule holds), ``[B, classes]``."""
-        return -(1 - f) @ F.softplus(self.theta).T
+        """Soft class scores (log-probability that some rule of the class holds), ``[B, classes]``."""
+        return self._per_class(-(1 - f) @ F.softplus(self.theta).T).logsumexp(-1)
 
     def rule_masks(self):
-        """Return ``[classes, features]`` bool: the features in each extracted rule."""
+        """Return ``[rules, features]`` bool: the features in each extracted rule."""
         return self.theta > 0
 
     def complexity(self):
@@ -203,8 +212,8 @@ class RuleLayer(nn.Module):
         return torch.sigmoid(self.theta).sum(-1).mean()
 
     @torch.no_grad()
-    def class_scores(self, f):
-        """Discrete score of each class's extracted rule.
+    def rule_scores(self, f):
+        """Discrete score of every extracted rule.
 
         Fewer missing features is better, ties go to the longer (more specific) rule, and empty
         rules never fire.
@@ -213,13 +222,18 @@ class RuleLayer(nn.Module):
             f (torch.Tensor): ``[B, features]`` binary features.
 
         Returns:
-            torch.Tensor: ``[B, classes]`` scores; ``>= 0`` means the rule fully fires.
+            torch.Tensor: ``[B, rules]`` scores; ``>= 0`` means the rule fully fires.
         """
         mask = self.rule_masks().float()
         length = mask.sum(-1)
         f = f.float().to(mask.device)
         score = -((1 - f) @ mask.T) * (f.shape[1] + 1) + length
         return score.masked_fill(length == 0, float("-inf"))
+
+    @torch.no_grad()
+    def class_scores(self, f):
+        """Score of each class's best rule, ``[B, classes]`` (see `rule_scores`)."""
+        return self._per_class(self.rule_scores(f)).max(-1).values
 
     @torch.no_grad()
     def predict(self, f):
@@ -229,11 +243,41 @@ class RuleLayer(nn.Module):
             f (torch.Tensor): ``[B, features]`` binary features.
 
         Returns:
-            tuple[torch.Tensor, torch.Tensor]: Predicted classes ``[B]`` and ``[B]`` bool: whether
-            the winning rule fully fires (otherwise it was only the closest rule).
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Predicted classes ``[B]``, ``[B]`` bool
+            whether the winning rule fully fires (otherwise it was only the closest rule), and the
+            winning rule's index ``[B]``.
         """
-        best, preds = self.class_scores(f).max(-1)
-        return preds, best >= 0
+        best, rule = self.rule_scores(f).max(-1)
+        return rule // self.rules_per_class, best >= 0, rule
+
+    @torch.no_grad()
+    def prune(self, f, targets, min_support=3, min_precision=0.5):
+        """Drop unreliable rules (only with several rules per class).
+
+        A rule is kept if it fully fires on at least ``min_support`` training images of its class
+        and at least ``min_precision`` of the images it fires on are of its class. Each class keeps
+        its best rule regardless, so pruning only removes extra disjuncts (e.g. catch-alls).
+
+        Args:
+            f (torch.Tensor): ``[N, features]`` binary features of the fitting images.
+            targets (torch.Tensor): ``[N]`` their classes (the classifier's predictions).
+            min_support (int): Minimum number of correct firings.
+            min_precision (float): Minimum share of correct firings.
+
+        Returns:
+            RuleLayer: ``self``, with dropped rules emptied (they never fire).
+        """
+        if self.rules_per_class == 1:
+            return self
+        fires = self.rule_scores(f) >= 0  # [N, rules]
+        rule_class = torch.arange(len(self.theta), device=fires.device) // self.rules_per_class
+        correct = (fires & (targets.to(fires.device)[:, None] == rule_class)).sum(0)
+        precision = correct / fires.sum(0).clamp(min=1)
+        keep = (correct >= min_support) & (precision >= min_precision)
+        keep[self._per_class(correct[None])[0].argmax(-1) + torch.arange(len(keep) // self.rules_per_class,
+                                                                         device=keep.device) * self.rules_per_class] = True
+        self.theta.data[~keep.to(self.theta.device)] = -10.0
+        return self
 
 
 def format_rules(rules, atoms, feature_concept, class_names=None, descriptions=None):
@@ -252,9 +296,10 @@ def format_rules(rules, atoms, feature_concept, class_names=None, descriptions=N
         that it implies the others, e.g. ``regions(c12, 4)`` implies ``regions(c12, 1)``).
     """
     lines = []
-    for k, mask in enumerate(rules.rule_masks().cpu()):
+    for r, mask in enumerate(rules.rule_masks().cpu()):
         if not mask.any():
             continue
+        k = r // rules.rules_per_class  # several rules of a class become several Prolog clauses
         name = class_names[k] if class_names else f"class{k}"
         name = "".join(ch if ch.isalnum() else "_" for ch in name.lower())
         # one feature per concept: the last, i.e. the strongest of nested ones like regions(c, 1) / regions(c, 4)

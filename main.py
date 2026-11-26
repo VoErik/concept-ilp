@@ -35,8 +35,9 @@ from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
 NUM_CLASSES = {"cub200": 200, "cifar100": 100}
 DEFAULT_K = {"image": 32, "patch": 8}
 DEFAULT_VIEWS = {"image": 10, "patch": 1}
-COLUMNS = ["features", "n", "per_image", "shared", "linear", "sparsity", "train_fid", "val_fid", "val_cov",
-           "fidelity", "fidelity_fired", "coverage", "ambiguity", "mean_rule_len"]  # columns of the rule sweep
+COLUMNS = ["features", "n", "per_image", "shared", "linear", "rules/class", "sparsity", "train_fid", "val_fid",
+           "val_cov", "fidelity", "fidelity_fired", "coverage", "ambiguity", "n_rules",
+           "mean_rule_len"]  # columns of the rule sweep
 
 
 def print_row(row):
@@ -103,7 +104,8 @@ def load_concepts(concept_dir, dev=None):
 def load_rules(concept_dir):
     """Load the rules chosen by the ``rules`` stage: ``(rules, summary_name)``."""
     ckpt = torch.load(Path(concept_dir) / "rules.pt")
-    rules = RuleLayer(*reversed(ckpt["state"]["theta"].shape))
+    n_rules, n_features = ckpt["state"]["theta"].shape
+    rules = RuleLayer(n_features, n_rules // ckpt["rules_per_class"], ckpt["rules_per_class"])
     rules.load_state_dict(ckpt["state"])
     return rules, ckpt["summary"]
 
@@ -256,35 +258,38 @@ def learn_rules(args):
         fit_features = s["train"][fit_idx] if out_aug is None else torch.cat([s["train"][fit_idx], s["extra"][aug_idx]])
         linear = linear_fidelity(s["train"], targets, s["test"], test_preds, n_classes, device=dev)
         shared = shared_signatures(s["train"], targets, n_classes)
-        for sparsity in args.sparsities:
-            rules = fit_rules(fit_features, fit_targets, n_classes, sparsity, args.steps, device=dev)
-            train_fid = rule_metrics(rules, fit_features, fit_targets, fit_targets)["fidelity"]
-            val = rule_metrics(rules, s["train"][val_idx], targets[val_idx], targets[val_idx])
-            m = rule_metrics(rules, s["test"], out_test["labels"], test_preds, groups)
-            row = dict(features=name, n=s["train"].shape[1], per_image=s["test"].sum(1).mean().item(),
-                       shared=shared, linear=linear, sparsity=sparsity, train_fid=train_fid,
-                       val_fid=val["fidelity"], val_cov=val["coverage"]) | m
-            table.append(row)
-            print_row(row)
-            candidates.append((val["coverage"] >= args.min_coverage, val["fidelity"], name, sparsity, rules))
+        for per_class in args.rules_per_class:
+            for sparsity in args.sparsities:
+                rules = fit_rules(fit_features, fit_targets, n_classes, sparsity, args.steps, per_class,
+                                  args.min_support, args.min_precision, device=dev)
+                train_fid = rule_metrics(rules, fit_features, fit_targets, fit_targets)["fidelity"]
+                val = rule_metrics(rules, s["train"][val_idx], targets[val_idx], targets[val_idx])
+                m = rule_metrics(rules, s["test"], out_test["labels"], test_preds, groups)
+                row = {"features": name, "n": s["train"].shape[1], "per_image": s["test"].sum(1).mean().item(),
+                       "shared": shared, "linear": linear, "rules/class": per_class, "sparsity": sparsity,
+                       "train_fid": train_fid, "val_fid": val["fidelity"], "val_cov": val["coverage"]} | m
+                table.append(row)
+                print_row(row)
+                candidates.append((val["coverage"] >= args.min_coverage, val["fidelity"], name, sparsity, rules))
 
     _, _, name, sparsity, rules = max(candidates, key=lambda c: c[:2])  # enough coverage first, then fidelity
     s = variants[name]
-    print(f"\nchosen on held-out training images: {name}, sparsity {sparsity} "
+    print(f"\nchosen on held-out training images: {name}, {rules.rules_per_class} rules/class, sparsity {sparsity} "
           f"(held-out coverage >= {args.min_coverage} where possible)")
     metrics = dict(classifier_accuracy=(test_preds == out_test["labels"]).float().mean().item(),
                    sae_fvu=out_test["sae_fvu"], dead_concepts=(out_train["concepts"].sum(0) == 0).sum().item(),
-                   features=name, sparsity=sparsity) | ceilings
+                   features=name, rules_per_class=rules.rules_per_class, sparsity=sparsity) | ceilings
     metrics |= rule_metrics(rules, s["test"], out_test["labels"], test_preds, groups)
 
     # Do the rules reflect what the classifier uses?
     m = out_train["concepts"].shape[1]
-    concept_mask = rule_concepts(rules, s["concept"], m)
-    rule_preds, fired = rules.predict(s["test"])
+    concept_mask = rule_concepts(rules, s["concept"], m)  # [rules, concepts]
+    rule_preds, fired, winning = rules.predict(s["test"])
     metrics |= intervention_test(classifier, sae, cargs.site, data["test_loader"], out_test, concept_mask,
-                                 rule_preds.cpu(), fired.cpu(), next(classifier.parameters()).device)
+                                 rule_preds, fired, winning, dev)
     if cargs.site == "image":
-        metrics |= contribution_alignment(classifier, sae, out_test, concept_mask)
+        class_mask = concept_mask.view(n_classes, rules.rules_per_class, -1).any(1)
+        metrics |= contribution_alignment(classifier, sae, out_test, class_mask)
 
     # CUB: where concepts fire, and the same rule learner on human attributes
     is_cub = hasattr(test_ds, "ids")
@@ -302,7 +307,8 @@ def learn_rules(args):
     for key, value in metrics.items():
         print(f"{key:32} {value:.4f}" if isinstance(value, float) else f"{key:32} {value}")
     out_dir = Path(args.concepts)
-    torch.save({"summary": name, "sparsity": sparsity, "state": rules.state_dict()}, out_dir / "rules.pt")
+    torch.save({"summary": name, "sparsity": sparsity, "rules_per_class": rules.rules_per_class,
+                "state": rules.state_dict()}, out_dir / "rules.pt")
     lines = format_rules(rules, s["atoms"], s["concept"], classes, descriptions)
     (out_dir / "rules.pl").write_text("\n".join(lines) + "\n")
     (out_dir / "metrics.json").write_text(json.dumps({"chosen": metrics, "sweep": table}, indent=2))
@@ -351,6 +357,11 @@ def parse_args(argv=None):
     r.add_argument("--sparsities", nargs="+", type=float, default=[0.03, 0.1, 0.3])
     r.add_argument("--steps", type=int, default=6000, help="rule training steps")
     r.add_argument("--views", type=int, default=4, help="augmented views per training image for fitting (0 = none)")
+    r.add_argument("--rules-per-class", nargs="+", type=int, default=[1, 2, 3])
+    r.add_argument("--min-support", type=int, default=3,
+                   help="with several rules per class: drop rules firing on fewer images of their class")
+    r.add_argument("--min-precision", type=float, default=0.5,
+                   help="with several rules per class: drop rules whose firings are mostly other classes")
     r.add_argument("--min-coverage", type=float, default=0.25,
                    help="choose among settings whose rules fully fire on at least this share of held-out images")
     return p.parse_args(argv)

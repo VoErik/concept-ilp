@@ -10,9 +10,9 @@ Explain a trained image classifier with unsupervised concepts and rules, in thre
      patch tokens entering the last block (the CLS token reads them there), for CNNs the cells of
      the last feature map (the head pools them).
    - `image`: the head's input, one vector per image.
-3. **Rules**: one rule per class, a conjunction of binary concept features, learned to reproduce
-   the classifier's predictions and written in Prolog syntax, e.g.
-   `laysan_albatross :- regions(c12, 4), has(_, c507).`
+3. **Rules**: one or more rules per class (several rules of a class are alternatives, i.e. several
+   Prolog clauses), each a conjunction of binary concept features, learned to reproduce the
+   classifier's predictions, e.g. `laysan_albatross :- regions(c12, 4), has(_, c507).`
 
 ```bash
 uv run main.py classifier --dataset cub200 --data-root /path/to/CUB_200_2011 --out runs/vit
@@ -44,9 +44,13 @@ The rules see binary features built from the concepts (`evaluate.summaries`):
   last block; for CNNs all regions); `attn_strong_25/10` (attention-weighted strength above a
   per-concept threshold)
 
-The `rules` stage fits rules for each variant and sparsity on 80% of the training images, each in
+The `rules` stage fits rules for each variant, number of rules per class (`--rules-per-class`,
+default 1 2 3) and sparsity on 80% of the training images, each in
 its eval view plus `--views` augmented views (default 4; targets are the classifier's predictions
-on each view; the views are cached in `outputs_views<N>.pt`). It chooses on the other 20%: the
+on each view; the views are cached in `outputs_views<N>.pt`). With several rules per class, a rule
+is kept only if it fully fires on at least `--min-support` (3) fitting images of its class and at
+least `--min-precision` (0.5) of its firings are its class; each class keeps its best rule. Several
+rules per class learn more slowly, so they may need more `--steps`. It chooses on the other 20%: the
 best held-out fidelity among settings whose rules fully fire on at least `--min-coverage` (default
 0.25) of the held-out images. The sweep is printed and saved in `metrics.json`; `train_fid` is
 measured on the fitting data including the augmented views, `val_fid` / `val_cov` on the held-out
@@ -58,14 +62,16 @@ Agreement with the classifier (on the test set, with the extracted crisp rules):
 
 - `fidelity`: rules agree with the classifier; `rule_acc`: with the true labels
 - `fidelity_fired`: fidelity where the winning rule fully fires; `coverage`: share of such images
-  (elsewhere the closest rule decides); `ambiguity`: classes whose rule fires, where any does
+  (elsewhere the closest rule decides); `ambiguity`: classes whose rule fires, where any does;
+  `n_rules`: non-empty rules
 - `group_fidelity`: same class group (last word of the class name, e.g. "Warbler")
 - `linear` (sweep): fidelity of a linear model on the same features, an upper bound for rules;
   `linear_strength` / `linear_attention_weighted`: the same on concept strengths (strongest region /
   summed over regions weighted by the classifier's attention)
 
-Do the rules reflect what the classifier uses? On test images where the rule of the classifier's
-class fires, the concept-site activations are edited and the rest of the classifier is run:
+Do the rules reflect what the classifier uses? On test images where a rule of the classifier's
+class fires and decides, the concept-site activations are edited (the concepts of that rule) and
+the rest of the classifier is run:
 
 - `necessity`: removing the rule's concepts changes the decision; `prob_drop`: how much probability
   the classifier's class loses (graded, informative when evidence is spread over many concepts)

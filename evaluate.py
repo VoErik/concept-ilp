@@ -214,8 +214,9 @@ def _fit(module, x, targets, loss_extra=None, steps=3000, lr=1e-2, batch_size=64
     return module
 
 
-def fit_rules(features, targets, n_classes, sparsity, steps=3000, seed=0, device=None):
-    """Learn one rule per class that reproduces ``targets`` from binary features.
+def fit_rules(features, targets, n_classes, sparsity, steps=3000, rules_per_class=1, min_support=3,
+              min_precision=0.5, seed=0, device=None):
+    """Learn rules per class that reproduce ``targets`` from binary features.
 
     Args:
         features (torch.Tensor): ``[N, F]`` binary features.
@@ -223,16 +224,19 @@ def fit_rules(features, targets, n_classes, sparsity, steps=3000, seed=0, device
         n_classes (int): Number of classes.
         sparsity (float): Weight of the rule-length penalty.
         steps (int): Training steps (minibatches of 64).
+        rules_per_class (int): Rules (disjuncts) per class.
+        min_support (int): With several rules per class, see `RuleLayer.prune`.
+        min_precision (float): With several rules per class, see `RuleLayer.prune`.
         seed (int): Random seed.
         device (torch.device, optional): Device to train on (default: the CPU).
 
     Returns:
-        RuleLayer: The trained rules (on the CPU).
+        RuleLayer: The trained (and pruned) rules, on the CPU.
     """
     torch.manual_seed(seed)
-    rules = RuleLayer(features.shape[1], n_classes)
-    return _fit(rules, features.float(), targets, lambda: sparsity * rules.complexity(), steps=steps,
-                device=device).cpu()
+    rules = RuleLayer(features.shape[1], n_classes, rules_per_class)
+    rules = _fit(rules, features.float(), targets, lambda: sparsity * rules.complexity(), steps=steps, device=device)
+    return rules.prune(features, targets, min_support, min_precision).cpu()
 
 
 def class_groups(class_names):
@@ -264,7 +268,7 @@ def rule_metrics(rules, features, labels, model_preds, groups=None):
         * ``group_fidelity``: rules and classifier pick classes from the same group.
         * ``coverage``: share of images where the winning rule fully fires (else the closest
           rule decides); ``ambiguity``: classes whose rule fires, where any does (ideal 1).
-        * ``mean_rule_len``: features per non-empty rule.
+        * ``n_rules``: non-empty rules; ``mean_rule_len``: features per non-empty rule.
     """
     scores = rules.class_scores(features).cpu()
     best, preds = scores.max(-1)
@@ -278,6 +282,7 @@ def rule_metrics(rules, features, labels, model_preds, groups=None):
         m["group_fidelity"] = (groups[preds] == groups[model_preds]).float().mean().item()
     return m | dict(coverage=fired.float().mean().item(),
                     ambiguity=n_firing[n_firing > 0].float().mean().nan_to_num().item(),
+                    n_rules=int((lengths > 0).sum()),
                     mean_rule_len=lengths[lengths > 0].float().mean().nan_to_num().item())
 
 
@@ -331,13 +336,13 @@ def explain_prediction(rules, features):
         features (torch.Tensor): ``[F]`` binary features of the image.
 
     Returns:
-        dict: ``pred`` (class the rules predict), ``fired`` (its rule fully fires) and
-        ``literals``: the rule's features as ``(feature, satisfied)`` pairs.
+        dict: ``pred`` (class the rules predict), ``fired`` (the deciding rule fully fires),
+        ``rule`` (its index) and ``literals``: its features as ``(feature, satisfied)`` pairs.
     """
-    pred = rules.class_scores(features[None])[0].argmax().item()
-    rule = rules.rule_masks()[pred].cpu()
-    literals = [(j, bool(features[j] > 0)) for j in rule.nonzero().flatten().tolist()]
-    return dict(pred=pred, fired=bool(rule.any()) and all(s for _, s in literals), literals=literals)
+    pred, fired, rule = (t.item() for t in rules.predict(features[None]))
+    mask = rules.rule_masks()[rule].cpu()
+    literals = [(j, bool(features[j] > 0)) for j in mask.nonzero().flatten().tolist()]
+    return dict(pred=pred, fired=bool(fired), rule=rule, literals=literals)
 
 
 # --------------------------------------------------------------------------------------------
@@ -345,7 +350,11 @@ def explain_prediction(rules, features):
 # --------------------------------------------------------------------------------------------
 
 def rule_concepts(rules, feature_concept, n_concepts):
-    """``[classes, n_concepts]`` bool: the concepts each rule uses (via any of its features)."""
+    """``[rules, n_concepts]`` bool: the concepts each rule uses (via any of its features).
+
+    Rule r belongs to class ``r // rules.rules_per_class``; use
+    ``.view(classes, rules_per_class, -1).any(1)`` for the concepts per class.
+    """
     masks = rules.rule_masks().cpu().float()
     return (masks @ F.one_hot(feature_concept, n_concepts).float()) > 0
 
@@ -375,11 +384,11 @@ def remove_concepts(classifier, sae, site, x, remove):
 
 
 @torch.no_grad()
-def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_preds, fired, device, seed=0):
+def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_preds, fired, winning, device, seed=0):
     """Causal test of the rules: edit the concepts inside the classifier and watch its decision.
 
-    For every test image where the rule of the classifier's predicted class fully fires, the
-    activations at the concept site are edited and the rest of the classifier is run:
+    For every test image where a rule of the classifier's predicted class fully fires (and wins),
+    the activations at the concept site are edited and the rest of the classifier is run:
 
     * necessity: remove the rule's concepts (subtract their SAE contributions, everywhere they are
       on). Does the classifier change its decision, and how much probability does its class lose?
@@ -394,9 +403,10 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
         site (str): Concept site.
         loader (DataLoader): Unshuffled test loader (the one ``out`` was computed on).
         out (dict): `encode_dataset` output on the test images.
-        concept_mask (torch.Tensor): ``[classes, n_concepts]`` from `rule_concepts`.
+        concept_mask (torch.Tensor): ``[rules, n_concepts]`` from `rule_concepts`.
         rule_preds (torch.Tensor): ``[N]`` rule predictions.
         fired (torch.Tensor): ``[N]`` whether the winning rule fully fires.
+        winning (torch.Tensor): ``[N]`` index of the winning rule (its concepts are tested).
         device (torch.device): Device to run on.
         seed (int): Seed for the random control concepts.
 
@@ -423,7 +433,7 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
         acts, ctx = classifier.split(x[local].to(device), site)
         z = sae.encode(acts)
         target = model_preds[ids].to(device)
-        rule = concept_mask[model_preds[ids]].to(device)
+        rule = concept_mask[winning[ids]].to(device)
         active = (z > 0).any(1) if site == "patch" else z > 0
         rand = torch.zeros_like(rule)
         for i in range(len(ids)):  # as many random active concepts as the rule has
