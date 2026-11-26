@@ -19,6 +19,7 @@ Popper is an optional dependency: ``uv sync --extra ilp``; it needs SWI-Prolog >
 
 import itertools
 import multiprocessing
+import warnings
 from collections import defaultdict
 
 import torch
@@ -28,8 +29,61 @@ from evaluate import attended_concepts, attended_regions
 RELATIONS = ("adjacent", "above")
 
 
+@torch.no_grad()
+def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidates, per_class=5, batch_size=64,
+                    device=None):
+    """Concepts the classifier relies on for each class of a group, measured by removing them.
+
+    For every candidate concept and image, the concept is removed from the image's patch-site
+    activations (its SAE contribution subtracted wherever it is on) and the rest of the classifier
+    is run. A concept's score for class k is the mean drop of the classifier's probability for k
+    over the images it assigns to k (images where the concept is off contribute 0), so it counts
+    both how often the concept occurs and how much the classifier depends on it.
+
+    Args:
+        classifier (Classifier): The model being explained.
+        sae (TopKSAE): Patch-site SAE.
+        dataset (Dataset): Training images with the eval transform.
+        indices (list[int]): The group's images in ``dataset``.
+        preds (torch.Tensor): Classifier predictions for all of ``dataset``.
+        classes (list[int]): The group's class indices.
+        candidates (list[int]): Concepts to test (e.g. those on in the group's attended regions).
+        per_class (int): Concepts selected per class.
+        batch_size (int): Images per forward pass.
+        device (torch.device, optional): Device; defaults to the classifier's.
+
+    Returns:
+        tuple[list[int], dict[int, list[tuple[int, float]]]]: Selected concepts (sorted), and per
+        class its selected concepts with their scores.
+    """
+    device = device or next(classifier.parameters()).device
+    drops = torch.zeros(len(indices), len(candidates))
+    for start in range(0, len(indices), batch_size):
+        ids = indices[start:start + batch_size]
+        x = torch.stack([dataset[i][0] for i in ids]).to(device)
+        acts, ctx = classifier.split(x, "patch")
+        z = sae.encode(acts)
+        target = preds[ids].to(device)[:, None]
+        p_before = classifier.finish(acts, ctx, "patch").softmax(-1).gather(1, target)[:, 0]
+        for j, c in enumerate(candidates):
+            edited = acts - z[..., c:c + 1] * sae.dec.weight[:, c]
+            p_after = classifier.finish(edited, ctx, "patch").softmax(-1).gather(1, target)[:, 0]
+            drops[start:start + len(ids), j] = (p_before - p_after).cpu()
+    group_preds = preds[indices]
+    selected, scores = set(), {}
+    for k in classes:
+        own = group_preds == k
+        if not own.any():
+            continue
+        mean = drops[own].mean(0)
+        top = mean.topk(min(per_class, len(candidates)))
+        scores[k] = [(candidates[j], v) for v, j in zip(top.values.tolist(), top.indices.tolist())]
+        selected.update(c for c, _ in scores[k])
+    return sorted(selected), scores
+
+
 def select_concepts(features, preds, classes, per_class=5):
-    """Concepts that best tell the classes of a group apart.
+    """Concepts that best tell the classes of a group apart (by frequency, not by the classifier).
 
     For every class, the concepts whose frequency in the class's images most exceeds their
     frequency in the group's other images.
@@ -52,26 +106,28 @@ def select_concepts(features, preds, classes, per_class=5):
     return sorted(selected)
 
 
-def image_regions(out, concepts):
+def image_regions(out, concepts, indices=None):
     """Per image, its attended regions holding selected concepts: ``{region: set(concepts)}``.
 
     Args:
         out (dict): Patch-site `evaluate.encode_dataset` output.
         concepts (list[int]): Selected concept indices.
+        indices (Iterable[int], optional): Images to describe (default: all).
 
     Returns:
-        list[dict[int, set[int]]]: One dict per image.
+        dict[int, dict[int, set[int]]]: Per image index, its regions and their concepts.
     """
     keep = torch.zeros(out["concepts"].shape[1], dtype=torch.bool)
     keep[concepts] = True
-    attended = attended_regions(out)
-    on = (out["patch_val"] > 0) & keep[out["patch_idx"].long()] & attended[..., None]  # [N, R, k]
-    result = []
-    for i in range(len(on)):
+    indices = list(range(len(out["patch_idx"]))) if indices is None else list(indices)
+    sub = {key: out[key][indices] for key in ("patch_idx", "patch_val", "attention")}
+    on = (sub["patch_val"] > 0) & keep[sub["patch_idx"].long()] & attended_regions(sub)[..., None]  # [n, R, k]
+    result = {}
+    for n, i in enumerate(indices):
         regions = defaultdict(set)
-        for r, slot in on[i].nonzero().tolist():
-            regions[r].add(int(out["patch_idx"][i, r, slot]))
-        result.append(dict(regions))
+        for r, slot in on[n].nonzero().tolist():
+            regions[r].add(int(sub["patch_idx"][n, r, slot]))
+        result[i] = dict(regions)
     return result
 
 
@@ -88,9 +144,10 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
 
     Args:
         path (Path): Task folder.
-        regions (list[dict]): Output of `image_regions` (indexed by image).
-        pos (list[int]): Positive image indices.
-        neg (list[int]): Negative image indices.
+        regions (dict[str, dict[int, set[int]]]): Per example name (a Prolog atom such as ``i12``
+            or ``a345``) its regions and their concepts, see `image_regions`.
+        pos (list[str]): Names of the positive examples.
+        neg (list[str]): Names of the negative examples.
         concepts (list[int]): Selected concepts; each becomes a unary predicate ``c<index>/1``.
         cols (int): Columns of the region grid.
         relations (Sequence[str]): Region relations to provide.
@@ -99,18 +156,18 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
     facts = defaultdict(list)
     for i in pos + neg:
         for r, cs in regions[i].items():
-            facts["region"].append(f"region(i{i},r{i}_{r}).")
+            facts["region"].append(f"region({i},{i}_r{r}).")
             for c in cs:
-                facts[f"c{c}"].append(f"c{c}(r{i}_{r}).")
+                facts[f"c{c}"].append(f"c{c}({i}_r{r}).")
         for r1, r2 in itertools.permutations(regions[i], 2):
             for name in relations:
                 if relation(name, r1, r2, cols):
-                    facts[name].append(f"{name}(r{i}_{r1},r{i}_{r2}).")
+                    facts[name].append(f"{name}({i}_r{r1},{i}_r{r2}).")
     # only predicates with facts are declared (unused ones could not occur in a rule anyway), so
     # the file is plain facts that both Prolog and clingo (which Popper also uses) can read
     lines = [fact for name in sorted(facts) for fact in facts[name]]
     (path / "bk.pl").write_text("\n".join(lines) + "\n")
-    (path / "exs.pl").write_text("\n".join([f"pos(target(i{i}))." for i in pos] + [f"neg(target(i{i}))." for i in neg]) + "\n")
+    (path / "exs.pl").write_text("\n".join([f"pos(target({i}))." for i in pos] + [f"neg(target({i}))." for i in neg]) + "\n")
     bias = ["head_pred(target,1).", "body_pred(region,2).", "type(target,(image,)).", "type(region,(image,reg)).",
             "direction(target,(in,)).", "direction(region,(in,out))."]
     for c in concepts:
@@ -124,6 +181,7 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
 
 def _popper_worker(path, timeout, max_vars, max_body, max_rules):
     """Run Popper in the current process and return its program as plain tuples."""
+    warnings.filterwarnings("ignore")  # Popper imports the deprecated pkg_resources
     from popper.loop import learn_solution
     from popper.util import Settings
 

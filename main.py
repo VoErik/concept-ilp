@@ -219,6 +219,23 @@ def encode_views(classifier, sae, site, dataset, views, batch_size, num_workers,
     return {key: torch.cat([o[key] for o in outs]) for key, value in outs[0].items() if torch.is_tensor(value)}
 
 
+def training_views(concept_dir, views, classifier, sae, site, data, dev):
+    """Concept outputs for ``views`` augmented passes over the training images (cached on disk).
+
+    Returns:
+        dict | None: See `encode_views`; None if ``views`` is 0.
+    """
+    if not views:
+        return None
+    path = Path(concept_dir) / f"outputs_views{views}.pt"
+    if path.exists():
+        return torch.load(path)
+    out = encode_views(classifier, sae, site, data["train_loader"].dataset, views,
+                       data["train_loader"].batch_size, data["train_loader"].num_workers, dev)
+    torch.save(out, path)
+    return out
+
+
 def learn_rules(args):
     """Stage 3: learn and choose rules, evaluate them, and write ``rules.pl`` and ``metrics.json``.
 
@@ -230,15 +247,7 @@ def learn_rules(args):
     cargs, classifier, sae, data, outputs = load_concepts(args.concepts)
     dev = next(classifier.parameters()).device
     out_train, out_test = outputs["train"], outputs["test"]
-    out_aug = None
-    if args.views:  # augmented training views, cached next to the other outputs
-        path = Path(args.concepts) / f"outputs_views{args.views}.pt"
-        if path.exists():
-            out_aug = torch.load(path)
-        else:
-            out_aug = encode_views(classifier, sae, cargs.site, data["train_loader"].dataset, args.views,
-                                   data["train_loader"].batch_size, data["train_loader"].num_workers, dev)
-            torch.save(out_aug, path)
+    out_aug = training_views(args.concepts, args.views, classifier, sae, cargs.site, data, dev)
     targets, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
     n_classes = out_train["logits"].shape[1]
     test_ds = data["test_loader"].dataset
@@ -333,9 +342,12 @@ def learn_ilp(args):
     """Stage 4: learn first-order rules over regions with Popper for one group of classes.
 
     Works within the classifier's decisions on the group: training images it assigns to a group
-    class are the examples (positives: that class; negatives: the group's other classes), and test
-    images it assigns to a group class are evaluated. A propositional baseline (the rule layer on
-    the same concepts, "on in an attended region") is fit to the same examples.
+    class are the examples (positives: that class; negatives: the group's other classes; plus
+    ``--views`` augmented views of these images, labeled by the classifier's prediction on each
+    view), and test images it assigns to a group class are evaluated. Concepts are selected per
+    class by their causal effect on the classifier (default) or by frequency. A propositional
+    baseline (the rule layer on the same concepts, "on in an attended region") is fit to the same
+    images.
     """
     import ilp
 
@@ -349,28 +361,51 @@ def learn_ilp(args):
     if len(members) < 2:
         raise SystemExit(f"group {args.group!r} has {len(members)} classes; need at least 2")
     train_preds, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
-    tr = torch.isin(train_preds, torch.tensor(members)).nonzero().flatten().tolist()
-    te = torch.isin(test_preds, torch.tensor(members)).nonzero().flatten().tolist()
-    concepts = ilp.select_concepts(attended_concepts(out_train)[tr], train_preds[tr], members, args.concepts_per_class)
-    print(f"group {args.group}: {len(members)} classes, {len(tr)} training / {len(te)} test images assigned to it, "
-          f"{len(concepts)} concepts")
-    regions_train, regions_test = ilp.image_regions(out_train, concepts), ilp.image_regions(out_test, concepts)
+    in_group = lambda preds: torch.isin(preds, torch.tensor(members)).nonzero().flatten().tolist()
+    tr, te = in_group(train_preds), in_group(test_preds)
+
+    # Concepts: those the classifier relies on per class (causal), or the most class-specific ones
+    attended = attended_concepts(out_train)[tr]
+    if args.selection == "causal":
+        candidates = (attended.mean(0) >= args.min_share).nonzero().flatten().tolist()
+        concepts, scores = ilp.causal_concepts(classifier, sae, data["train_eval"], tr, train_preds, members,
+                                               candidates, args.concepts_per_class, device=dev)
+        for k, ranked in scores.items():
+            print(f"  {classes[k]}: " + ", ".join(f"c{c} ({v:+.3f})" for c, v in ranked))
+    else:
+        concepts, scores = ilp.select_concepts(attended, train_preds[tr], members, args.concepts_per_class), {}
+
+    # Examples: the eval view of each group image, plus augmented views assigned to the group
+    out_aug = training_views(args.concepts, args.views, classifier, sae, cargs.site, data, dev)
+    n_train = len(train_preds)
+    aug = []
+    if out_aug is not None:
+        aug_preds = out_aug["logits"].argmax(-1)
+        aug = [v * n_train + i for v in range(args.views) for i in tr
+               if int(aug_preds[v * n_train + i]) in members]
+    names = {f"i{i}": (i, int(train_preds[i])) for i in tr} | {f"a{j}": (j, int(aug_preds[j])) for j in aug}
+    regions = {f"i{i}": r for i, r in ilp.image_regions(out_train, concepts, tr).items()}
+    if aug:
+        regions |= {f"a{j}": r for j, r in ilp.image_regions(out_aug, concepts, aug).items()}
+    regions_test = ilp.image_regions(out_test, concepts, te)
     cols = out_train["grid"][1]
+    print(f"group {args.group}: {len(members)} classes, {len(tr)} training images (+{len(aug)} augmented views) / "
+          f"{len(te)} test images assigned to it, {len(concepts)} concepts ({args.selection})")
     out_dir = Path(args.concepts) / f"ilp_{args.group.lower()}"
     slug = lambda name: "".join(ch if ch.isalnum() else "_" for ch in name.lower())
 
     programs, precision, lines = {}, {}, []
     for k in members:
-        pos = [i for i in tr if train_preds[i] == k]
-        neg = [i for i in tr if train_preds[i] != k]
+        pos = [n for n, (_, pred) in names.items() if pred == k]
+        neg = [n for n, (_, pred) in names.items() if pred != k]
         task = out_dir / "tasks" / slug(classes[k])
-        ilp.write_task(task, regions_train, pos, neg, concepts, cols, args.relations)
+        ilp.write_task(task, regions, pos, neg, concepts, cols, args.relations)
         programs[k] = ilp.run_popper(task, args.timeout, args.max_vars, args.max_body, args.max_rules)
-        fires = [i for i in tr if ilp.program_fires(programs[k], regions_train[i], cols) is not None]
+        fires = [i for i in tr if ilp.program_fires(programs[k], regions[f"i{i}"], cols) is not None]
         precision[k] = sum(train_preds[i] == k for i in fires) / max(len(fires), 1)
+        recall = sum(train_preds[i] == k for i in fires) / max(sum(train_preds[i] == k for i in tr), 1)
         lines += ilp.format_program(programs[k], slug(classes[k]))
-        print(f"{classes[k]}: {len(programs[k])} clauses, training precision {precision[k]:.2f}, "
-              f"recall {sum(train_preds[i] == k for i in fires) / max(len(pos), 1):.2f}")
+        print(f"{classes[k]}: {len(programs[k])} clauses, training precision {precision[k]:.2f}, recall {recall:.2f}")
 
     # Evaluate on the test images the classifier assigns to the group
     m = out_test["concepts"].shape[1]
@@ -392,7 +427,8 @@ def learn_ilp(args):
                     image_concepts[i, int(p[1:])] = True
     n = len(te)
     lengths = [len(c) for prog in programs.values() for c in prog]
-    metrics = dict(group=args.group, classes=len(members), concepts=len(concepts), test_images=n,
+    metrics = dict(group=args.group, classes=len(members), concepts=len(concepts), selection=args.selection,
+                   training_examples=len(names), test_images=n,
                    ilp_fidelity=agree / max(n, 1), ilp_coverage=covered / max(n, 1),
                    ilp_fidelity_fired=agree / max(covered, 1), ilp_ambiguity=n_firing / max(covered, 1),
                    ilp_clauses=len(lengths), ilp_mean_clause_len=sum(lengths) / max(len(lengths), 1))
@@ -403,17 +439,32 @@ def learn_ilp(args):
     local = {k: j for j, k in enumerate(members)}
     to_local = lambda preds, idx: torch.tensor([local[int(preds[i])] for i in idx])
     f_train, f_test = ilp.group_features(out_train, concepts), ilp.group_features(out_test, concepts)
-    rules = fit_rules(f_train[tr], to_local(train_preds, tr), len(members), args.sparsity, args.steps, device=dev)
+    fit_x, fit_y = f_train[tr], to_local(train_preds, tr)
+    if aug:
+        fit_x = torch.cat([fit_x, ilp.group_features(out_aug, concepts)[aug]])
+        fit_y = torch.cat([fit_y, to_local(aug_preds, aug)])
+    rules = fit_rules(fit_x, fit_y, len(members), args.sparsity, args.steps, device=dev)
     base = rule_metrics(rules, f_test[te], to_local(test_preds, te), to_local(test_preds, te))
-    rule_preds, fired, _ = rules.predict(f_test[te])
+    rule_preds, fired, winning = rules.predict(f_test[te])
     base["fidelity_strict"] = (fired & (rule_preds == to_local(test_preds, te))).float().mean().item()
     metrics |= {f"propositional_{k}": v for k, v in base.items() if k in
                 ("fidelity", "fidelity_strict", "fidelity_fired", "coverage", "ambiguity", "mean_rule_len")}
+    base_concepts = torch.zeros(len(test_preds), m, dtype=torch.bool)
+    rule_masks = rules.rule_masks()
+    for row, i in enumerate(te):
+        base_concepts[i, torch.tensor(concepts)[rule_masks[winning[row]]]] = True
+    base_selected = torch.zeros(len(test_preds), dtype=torch.bool)
+    base_selected[te] = fired & (rule_preds == to_local(test_preds, te))
+    metrics |= {f"propositional_{k}": v for k, v in intervention_test(
+        classifier, sae, cargs.site, data["test_loader"], out_test, base_concepts, base_selected, dev).items()
+        if k in ("necessity", "necessity_random", "prob_drop", "prob_drop_random", "tested_images")}
 
     for key, value in metrics.items():
         print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")
     (out_dir / "programs.pl").write_text("\n".join(lines) + "\n")
-    (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts}, indent=2))
+    selection = {classes[k]: ranked for k, ranked in scores.items()}
+    (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts, "causal_scores": selection},
+                                                     indent=2))
     print(f"wrote {len(lines)} clauses to {out_dir / 'programs.pl'}")
 
 
@@ -473,6 +524,11 @@ def parse_args(argv=None):
     i.add_argument("concepts", help="folder of a patch-site concept run")
     i.add_argument("--group", default="Gull", help="class group (last word of the class names)")
     i.add_argument("--concepts-per-class", type=int, default=5, help="concepts selected per class of the group")
+    i.add_argument("--selection", default="causal", choices=["causal", "frequency"],
+                   help="select concepts by their effect on the classifier, or by how class-specific they are")
+    i.add_argument("--min-share", type=float, default=0.05,
+                   help="causal selection: test concepts on in attended regions of at least this share of the group's images")
+    i.add_argument("--views", type=int, default=4, help="augmented views per training image as extra examples (0 = none)")
     i.add_argument("--relations", nargs="*", default=["adjacent", "above"], help="region relations (none: no relations)")
     i.add_argument("--timeout", type=int, default=120, help="Popper search time per class (seconds)")
     i.add_argument("--max-vars", type=int, default=5)
