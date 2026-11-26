@@ -133,7 +133,7 @@ def attended_concepts(out, mass=ATTENDED_MASS):
     return (result > 0).float()
 
 
-def summaries(out_train, out_test):
+def summaries(out_train, out_test, out_extra=None):
     """Per-image binary features built from the concepts, in several variants.
 
     * ``present``: concept on (patch site: in some region). Atom ``has(_, c12)`` / ``c12``.
@@ -144,34 +144,50 @@ def summaries(out_train, out_test):
       ("in at least 4 regions").
     * ``attended`` (patch site): concept on in a region the classifier reads most (see
       `attended_regions`). Atom ``has(R12, c12), attended(R12)``.
+    * ``attn_strong_25`` / ``attn_strong_10`` (patch site): attention-weighted strength (see
+      `attention_weighted_strength`) above a per-concept threshold that at most 25 / 10 % of
+      training images exceed. Atom ``attended_strong(c12)``.
+
+    Thresholds always come from ``out_train``, so all splits are binarized the same way.
 
     Args:
         out_train (dict): `encode_dataset` output on the training images.
         out_test (dict): `encode_dataset` output on the test images.
+        out_extra (dict, optional): Another output to binarize the same way (e.g. augmented
+            training views); its features are returned under ``extra``.
 
     Returns:
-        dict[str, dict]: Per variant: ``train`` / ``test`` features ``[N, F]``, ``concept``
-        ``[F]`` (concept index of each feature) and ``atoms`` (Prolog atom of each feature).
+        dict[str, dict]: Per variant: ``train`` / ``test`` (/ ``extra``) features ``[N, F]``,
+        ``concept`` ``[F]`` (concept index of each feature) and ``atoms`` (Prolog atom of each
+        feature).
     """
     m = out_train["concepts"].shape[1]
     concepts = torch.arange(m)
     patch = "patch_idx" in out_train
-    result = {"present": dict(train=out_train["concepts"], test=out_test["concepts"], concept=concepts,
-                              atoms=[f"has(_, c{c})" if patch else f"c{c}" for c in range(m)])}
+
+    def above(values, share):
+        """Binarizer: ``values(out) >`` per-concept thresholds exceeded in ``share`` of training images."""
+        threshold = torch.quantile(values(out_train).float(), 1 - share, dim=0).clamp(min=1e-6)
+        return lambda out: (values(out) > threshold).float()
+
+    variants = {"present": (lambda out: out["concepts"], concepts,
+                            [f"has(_, c{c})" if patch else f"c{c}" for c in range(m)])}
     for share in STRONG_SHARES:
-        threshold = torch.quantile(out_train["strength"].float(), 1 - share, dim=0).clamp(min=1e-6)
-        result[f"strong_{share * 100:.0f}"] = dict(
-            train=(out_train["strength"] > threshold).float(), test=(out_test["strength"] > threshold).float(),
-            concept=concepts, atoms=[f"strong(c{c})" for c in range(m)])
+        variants[f"strong_{share * 100:.0f}"] = (above(lambda out: out["strength"], share), concepts,
+                                                  [f"strong(c{c})" for c in range(m)])
     if patch:
-        counts_train, counts_test = region_counts(out_train), region_counts(out_test)
-        result["extent"] = dict(
-            train=torch.cat([(counts_train >= n).float() for n in EXTENT_REGIONS], 1),
-            test=torch.cat([(counts_test >= n).float() for n in EXTENT_REGIONS], 1),
-            concept=concepts.repeat(len(EXTENT_REGIONS)),
-            atoms=[f"regions(c{c}, {n})" for n in EXTENT_REGIONS for c in range(m)])
-        result["attended"] = dict(train=attended_concepts(out_train), test=attended_concepts(out_test),
-                                  concept=concepts, atoms=[f"has(R{c}, c{c}), attended(R{c})" for c in range(m)])
+        variants["extent"] = (
+            lambda out: torch.cat([(region_counts(out) >= n).float() for n in EXTENT_REGIONS], 1),
+            concepts.repeat(len(EXTENT_REGIONS)), [f"regions(c{c}, {n})" for n in EXTENT_REGIONS for c in range(m)])
+        variants["attended"] = (attended_concepts, concepts, [f"has(R{c}, c{c}), attended(R{c})" for c in range(m)])
+        for share in (0.25, 0.1):
+            variants[f"attn_strong_{share * 100:.0f}"] = (above(attention_weighted_strength, share), concepts,
+                                                          [f"attended_strong(c{c})" for c in range(m)])
+    result = {}
+    for name, (features, concept, atoms) in variants.items():
+        result[name] = dict(train=features(out_train), test=features(out_test), concept=concept, atoms=atoms)
+        if out_extra is not None:
+            result[name]["extra"] = features(out_extra)
     return result
 
 
@@ -179,8 +195,13 @@ def summaries(out_train, out_test):
 # Rules
 # --------------------------------------------------------------------------------------------
 
-def _fit(module, x, targets, loss_extra=None, steps=3000, lr=1e-2, batch_size=64):
-    """Train ``module`` with cross-entropy on minibatches of ``(x, targets)`` (plus ``loss_extra()``)."""
+def _fit(module, x, targets, loss_extra=None, steps=3000, lr=1e-2, batch_size=64, device=None):
+    """Train ``module`` with cross-entropy on minibatches of ``(x, targets)`` (plus ``loss_extra()``).
+
+    Data and module are moved to ``device`` (default: the CPU); the module stays there.
+    """
+    device = device or torch.device("cpu")
+    module, x, targets = module.to(device), x.to(device), targets.to(device)
     opt = torch.optim.AdamW(module.parameters(), lr=lr, weight_decay=0.0)
     for _ in range(steps):
         i = torch.randint(len(x), (batch_size,))
@@ -193,7 +214,7 @@ def _fit(module, x, targets, loss_extra=None, steps=3000, lr=1e-2, batch_size=64
     return module
 
 
-def fit_rules(features, targets, n_classes, sparsity, steps=3000, seed=0):
+def fit_rules(features, targets, n_classes, sparsity, steps=3000, seed=0, device=None):
     """Learn one rule per class that reproduces ``targets`` from binary features.
 
     Args:
@@ -203,13 +224,15 @@ def fit_rules(features, targets, n_classes, sparsity, steps=3000, seed=0):
         sparsity (float): Weight of the rule-length penalty.
         steps (int): Training steps (minibatches of 64).
         seed (int): Random seed.
+        device (torch.device, optional): Device to train on (default: the CPU).
 
     Returns:
         RuleLayer: The trained rules (on the CPU).
     """
     torch.manual_seed(seed)
     rules = RuleLayer(features.shape[1], n_classes)
-    return _fit(rules, features.float(), targets, lambda: sparsity * rules.complexity(), steps=steps)
+    return _fit(rules, features.float(), targets, lambda: sparsity * rules.complexity(), steps=steps,
+                device=device).cpu()
 
 
 def class_groups(class_names):
@@ -258,7 +281,7 @@ def rule_metrics(rules, features, labels, model_preds, groups=None):
                     mean_rule_len=lengths[lengths > 0].float().mean().nan_to_num().item())
 
 
-def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
+def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0, device=None):
     """Fidelity of a linear model on the same inputs: an upper bound for what rules can explain.
 
     Args:
@@ -268,6 +291,7 @@ def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
         test_targets (torch.Tensor): ``[M]`` classifier predictions on the test images.
         n_classes (int): Number of classes.
         seed (int): Random seed.
+        device (torch.device, optional): Device to train on (default: the CPU).
 
     Returns:
         float: Share of test images where the linear model agrees with the classifier.
@@ -275,7 +299,7 @@ def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
     torch.manual_seed(seed)
     mean, std = x_train.float().mean(0), x_train.float().std(0).clamp(min=1e-6)
     scale = lambda x: (x.float() - mean) / std
-    lin = _fit(torch.nn.Linear(x_train.shape[1], n_classes), scale(x_train), targets)
+    lin = _fit(torch.nn.Linear(x_train.shape[1], n_classes), scale(x_train), targets, device=device).cpu()
     with torch.no_grad():
         return (lin(scale(x_test)).argmax(-1) == test_targets).float().mean().item()
 

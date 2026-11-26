@@ -35,12 +35,22 @@ Google-style docstrings; `main.py -h` and `main.py <stage> -h` list all options.
 
 ## How the rules are chosen
 
-The rules see binary features built from the concepts (`evaluate.summaries`): `present` (on
-anywhere), `strong_50/25/10` (on above a per-concept threshold exceeded in at most that share of
-training images) and, at the patch site, `extent` (on in at least 1 / 4 / 16 regions) and
-`attended` (on in a region the classifier reads most: the fewest regions holding half of the ViT's
-CLS-token attention in the last block; for CNNs all regions). The `rules` stage fits rules for every variant and sparsity on 80% of the training images and keeps the one with
-the best fidelity on the other 20%. The sweep is printed and saved in `metrics.json`.
+The rules see binary features built from the concepts (`evaluate.summaries`):
+
+- `present`: on anywhere; `strong_50/25/10`: on above a per-concept threshold exceeded in at most
+  that share of training images
+- patch site: `extent` (on in at least 1 / 4 / 16 regions); `attended` (on in a region the
+  classifier reads most: the fewest regions holding half of the ViT's CLS-token attention in the
+  last block; for CNNs all regions); `attn_strong_25/10` (attention-weighted strength above a
+  per-concept threshold)
+
+The `rules` stage fits rules for each variant and sparsity on 80% of the training images, each in
+its eval view plus `--views` augmented views (default 4; targets are the classifier's predictions
+on each view; the views are cached in `outputs_views<N>.pt`). It chooses on the other 20%: the
+best held-out fidelity among settings whose rules fully fire on at least `--min-coverage` (default
+0.25) of the held-out images. The sweep is printed and saved in `metrics.json`; `train_fid` is
+measured on the fitting data including the augmented views, `val_fid` / `val_cov` on the held-out
+images.
 
 ## Metrics
 
