@@ -102,10 +102,12 @@ co-occurrence named sea backgrounds after seabird bills.
 
 `main.py ilp` learns, for one group of similar classes (e.g. the gulls), a Prolog program per
 class with [Popper](https://github.com/logic-and-learning-lab/Popper). Per class, a few concepts
-are selected (`--concepts-per-class`, default 5): by default those the classifier relies on most,
-measured by removing each concept inside the classifier and recording how much probability the
-class loses on its images (`--selection causal`); alternatively the most class-specific ones
-(`--selection frequency`). Each image becomes facts over its attended regions that hold a
+are selected (`--concepts-per-class`, default 5): by default those the classifier relies on most
+(`--selection causal`), chosen greedily: each step adds the concept whose removal inside the
+classifier, together with the concepts chosen so far, costs the class the most probability on its
+images. Choosing jointly also finds concepts that only matter together (redundant evidence).
+Alternatively the most class-specific ones (`--selection frequency`). `group_classifier_accuracy`
+reports how well the classifier itself does on the group, as context. Each image becomes facts over its attended regions that hold a
 selected concept, plus relations between regions:
 
 ```prolog

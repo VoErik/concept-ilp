@@ -370,6 +370,7 @@ def learn_ilp(args):
         candidates = (attended.mean(0) >= args.min_share).nonzero().flatten().tolist()
         concepts, scores = ilp.causal_concepts(classifier, sae, data["train_eval"], tr, train_preds, members,
                                                candidates, args.concepts_per_class, device=dev)
+        print("concepts chosen per class (cumulative probability drop when removed together):")
         for k, ranked in scores.items():
             print(f"  {classes[k]}: " + ", ".join(f"c{c} ({v:+.3f})" for c, v in ranked))
     else:
@@ -427,8 +428,13 @@ def learn_ilp(args):
                     image_concepts[i, int(p[1:])] = True
     n = len(te)
     lengths = [len(c) for prog in programs.values() for c in prog]
+    labels = out_test["labels"]
+    true_group = torch.isin(labels, torch.tensor(members))
     metrics = dict(group=args.group, classes=len(members), concepts=len(concepts), selection=args.selection,
                    training_examples=len(names), test_images=n,
+                   # how well the classifier itself does on the group (context for explaining it)
+                   group_classifier_accuracy=(test_preds[true_group] == labels[true_group]).float().mean().item(),
+                   group_assigned_correctly=(labels[te] == test_preds[te]).float().mean().item(),
                    ilp_fidelity=agree / max(n, 1), ilp_coverage=covered / max(n, 1),
                    ilp_fidelity_fired=agree / max(covered, 1), ilp_ambiguity=n_firing / max(covered, 1),
                    ilp_clauses=len(lengths), ilp_mean_clause_len=sum(lengths) / max(len(lengths), 1))
@@ -525,7 +531,7 @@ def parse_args(argv=None):
     i.add_argument("--group", default="Gull", help="class group (last word of the class names)")
     i.add_argument("--concepts-per-class", type=int, default=5, help="concepts selected per class of the group")
     i.add_argument("--selection", default="causal", choices=["causal", "frequency"],
-                   help="select concepts by their effect on the classifier, or by how class-specific they are")
+                   help="select concepts jointly by their effect on the classifier, or by how class-specific they are")
     i.add_argument("--min-share", type=float, default=0.05,
                    help="causal selection: test concepts on in attended regions of at least this share of the group's images")
     i.add_argument("--views", type=int, default=4, help="augmented views per training image as extra examples (0 = none)")

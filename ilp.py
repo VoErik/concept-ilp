@@ -32,13 +32,14 @@ RELATIONS = ("adjacent", "above")
 @torch.no_grad()
 def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidates, per_class=5, batch_size=64,
                     device=None):
-    """Concepts the classifier relies on for each class of a group, measured by removing them.
+    """Concepts the classifier relies on for each class of a group, selected jointly by removing them.
 
-    For every candidate concept and image, the concept is removed from the image's patch-site
-    activations (its SAE contribution subtracted wherever it is on) and the rest of the classifier
-    is run. A concept's score for class k is the mean drop of the classifier's probability for k
-    over the images it assigns to k (images where the concept is off contribute 0), so it counts
-    both how often the concept occurs and how much the classifier depends on it.
+    Removing a concept means subtracting its SAE contribution from the patch-site activations
+    wherever it is on, then running the rest of the classifier. Per class k, concepts are chosen
+    greedily: each step adds the candidate whose removal, together with the concepts chosen so far,
+    lowers the classifier's probability for k the most (mean over the images it assigns to k).
+    Choosing jointly finds concepts that only matter together, e.g. when the classifier has
+    redundant evidence and removing a single concept is compensated by others.
 
     Args:
         classifier (Classifier): The model being explained.
@@ -47,38 +48,46 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
         indices (list[int]): The group's images in ``dataset``.
         preds (torch.Tensor): Classifier predictions for all of ``dataset``.
         classes (list[int]): The group's class indices.
-        candidates (list[int]): Concepts to test (e.g. those on in the group's attended regions).
+        candidates (list[int]): Concepts to choose from (e.g. those on in the group's attended regions).
         per_class (int): Concepts selected per class.
         batch_size (int): Images per forward pass.
         device (torch.device, optional): Device; defaults to the classifier's.
 
     Returns:
         tuple[list[int], dict[int, list[tuple[int, float]]]]: Selected concepts (sorted), and per
-        class its selected concepts with their scores.
+        class its concepts in the order chosen, each with the cumulative probability drop after
+        removing it together with the ones before.
     """
     device = device or next(classifier.parameters()).device
-    drops = torch.zeros(len(indices), len(candidates))
-    for start in range(0, len(indices), batch_size):
-        ids = indices[start:start + batch_size]
-        x = torch.stack([dataset[i][0] for i in ids]).to(device)
-        acts, ctx = classifier.split(x, "patch")
-        z = sae.encode(acts)
-        target = preds[ids].to(device)[:, None]
-        p_before = classifier.finish(acts, ctx, "patch").softmax(-1).gather(1, target)[:, 0]
-        for j, c in enumerate(candidates):
-            edited = acts - z[..., c:c + 1] * sae.dec.weight[:, c]
-            p_after = classifier.finish(edited, ctx, "patch").softmax(-1).gather(1, target)[:, 0]
-            drops[start:start + len(ids), j] = (p_before - p_after).cpu()
-    group_preds = preds[indices]
+    weights = sae.dec.weight  # [D, n_concepts]
     selected, scores = set(), {}
     for k in classes:
-        own = group_preds == k
-        if not own.any():
+        own = [i for i in indices if preds[i] == k]
+        if not own:
             continue
-        mean = drops[own].mean(0)
-        top = mean.topk(min(per_class, len(candidates)))
-        scores[k] = [(candidates[j], v) for v, j in zip(top.values.tolist(), top.indices.tolist())]
-        selected.update(c for c, _ in scores[k])
+        chunks = []  # per chunk of the class's images: what the greedy search needs, kept on the device
+        for start in range(0, len(own), batch_size):
+            ids = own[start:start + batch_size]
+            acts, ctx = classifier.split(torch.stack([dataset[i][0] for i in ids]).to(device), "patch")
+            p_before = classifier.finish(acts, ctx, "patch").softmax(-1)[:, k]
+            chunks.append(dict(acts=acts, ctx=ctx, z=sae.encode(acts), p_before=p_before,
+                               removed=torch.zeros_like(acts)))
+        chosen = []
+        for _ in range(min(per_class, len(candidates))):
+            best = (None, float("-inf"))
+            for c in candidates:
+                if c in [cc for cc, _ in chosen]:
+                    continue
+                drop = sum((ch["p_before"] - classifier.finish(
+                    ch["acts"] - ch["removed"] - ch["z"][..., c:c + 1] * weights[:, c], ch["ctx"], "patch"
+                ).softmax(-1)[:, k]).sum().item() for ch in chunks) / len(own)
+                if drop > best[1]:
+                    best = (c, drop)
+            chosen.append(best)
+            for ch in chunks:
+                ch["removed"] += ch["z"][..., best[0]:best[0] + 1] * weights[:, best[0]]
+        scores[k] = chosen
+        selected.update(c for c, _ in chosen)
     return sorted(selected), scores
 
 
