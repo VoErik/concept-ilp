@@ -46,8 +46,12 @@ predictions):
 uv run sweep_rules.py runs/cub/model.pt
 ```
 
-On CUB the sweep also refits the human-attribute baseline with each setting, so the two can be
-compared at their own best settings.
+It refits one rule per class at several sparsities, with and without merging concepts:
+concepts whose SAE decoder directions are similar (cosine >= threshold) are OR-ed into one
+concept, `g :- c15.  g :- c427.`. Such concepts encode nearly the same feature, but TopK lets
+only some of them fire on a given image, so rules that require one of them miss the others.
+`linear_ceiling` shows how much information merging removes. On CUB the sweep also refits the
+human-attribute baseline at each sparsity.
 
 ## Metrics
 
