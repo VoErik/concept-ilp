@@ -117,23 +117,62 @@ def linear_bounds(out_train, out_test):
             for key in ["z", "concepts"]}
 
 
-def merge_concepts(decoder_weight, threshold):
-    """Group concepts whose SAE decoder directions have cosine similarity >= `threshold`
-    (single linkage: connected groups of similar concepts). Such concepts reconstruct nearly the
-    same feature, but TopK lets only some of them fire on a given image.
+def species_profile(concepts, preds, n_classes):
+    """[classes, concepts]: how often each concept is on in the images the classifier assigns to
+    each species (rows of species without images are 0)."""
+    onehot = F.one_hot(preds, n_classes).float()
+    return (onehot.T @ concepts.float()) / onehot.sum(0).clamp(min=1)[:, None]
 
-    `decoder_weight` is the SAE decoder's [features, concepts] weight. Returns a [concepts] tensor
-    of group ids 0..n_groups-1.
+
+def species_consistency(concepts, preds, n_classes, stable=0.8, common=0.5):
+    """Do species show a consistent set of concepts? (computed on the classifier's predictions)
+
+    - top_freq: median over species of how often the species' most common concept is on.
+      Low means species show different concepts on different images (variants).
+    - n_stable: median number of concepts that are on in >= `stable` of a species' images.
+    - shared: share of species with stable concepts whose stable concepts are all common
+      (>= `common`) in another species too. High means similar species share their signature.
     """
-    w = F.normalize(decoder_weight.detach().float().cpu(), dim=0)
-    similar = (w.T @ w) >= threshold  # includes each concept itself
-    labels = torch.arange(similar.shape[0])
-    while True:  # propagate the smallest label through each connected group
-        new = torch.where(similar, labels[None, :], labels.max() + 1).min(1).values
-        if torch.equal(new, labels):
-            break
-        labels = new
-    return torch.unique(labels, return_inverse=True)[1]
+    freq = species_profile(concepts, preds, n_classes)[torch.bincount(preds, minlength=n_classes) > 0]
+    is_stable, is_common = freq >= stable, freq >= common
+    contained = (is_stable.float() @ (~is_common).float().T) == 0  # k's stable concepts all common in j
+    contained.fill_diagonal_(False)
+    has_stable = is_stable.any(1)
+    return dict(
+        top_freq=freq.max(1).values.median().item(),
+        n_stable=is_stable.sum(1).float().median().item(),
+        shared=contained.any(1)[has_stable].float().mean().nan_to_num().item(),
+    )
+
+
+def merge_by_firing(concepts, preds, n_classes, threshold, max_overlap=0.1):
+    """Group interchangeable concepts: they fire on the same species (cosine similarity of their
+    per-species firing >= `threshold`) but rarely on the same image (Jaccard overlap <=
+    `max_overlap`), like the front- and side-view variant of a species' marking. Every pair in a
+    group must satisfy both, so concepts that fire together (e.g. a species' bill and its wing)
+    are never merged, not even through a chain of other concepts.
+
+    Returns a [concepts] tensor of group ids 0..n_groups-1.
+    """
+    c = concepts.float()
+    profile = F.normalize(species_profile(c, preds, n_classes), dim=0)
+    sim = profile.T @ profile
+    inter = c.T @ c
+    n = c.sum(0)
+    overlap = inter / (n[:, None] + n[None, :] - inter).clamp(min=1)
+    ok = (sim >= threshold) & (overlap <= max_overlap)
+    i, j = torch.triu(ok, diagonal=1).nonzero(as_tuple=True)
+    order = sim[i, j].argsort(descending=True)
+    group = list(range(len(n)))
+    members = {g: [g] for g in group}
+    for a, b in zip(i[order].tolist(), j[order].tolist()):  # most similar pairs first
+        ga, gb = group[a], group[b]
+        if ga == gb or not ok[members[ga]][:, members[gb]].all():
+            continue
+        for x in members[gb]:
+            group[x] = ga
+        members[ga] += members.pop(gb)
+    return torch.unique(torch.tensor(group), return_inverse=True)[1]
 
 
 def apply_merge(concepts, group_ids):

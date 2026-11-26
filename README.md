@@ -46,12 +46,19 @@ predictions):
 uv run sweep_rules.py runs/cub/model.pt
 ```
 
-It refits one rule per class at several sparsities, with and without merging concepts:
-concepts whose SAE decoder directions are similar (cosine >= threshold) are OR-ed into one
-concept, `g :- c15.  g :- c427.`. Such concepts encode nearly the same feature, but TopK lets
-only some of them fire on a given image, so rules that require one of them miss the others.
-`linear_ceiling` shows how much information merging removes. On CUB the sweep also refits the
-human-attribute baseline at each sparsity.
+It refits the rules for merge threshold x rules per class (1 or 2) x sparsity.
+
+- Merging ORs interchangeable concepts into one, `g :- c15.  g :- c427.`: concepts that fire on
+  the same species but rarely on the same image (e.g. the same marking seen from two angles).
+  Every pair in a group must satisfy both, so concepts that fire together are never merged.
+  `linear_ceiling` shows how much information merging removes; `largest` is the biggest group.
+- `top_freq`, `n_stable`, `shared` describe how consistently species show their concepts: how
+  often a species' most common concept is on (median over species), how many concepts are on in
+  at least 80% of its images, and the share of species whose stable concepts are also common in
+  another species. Low `top_freq` means species have variants (merging or 2 rules per class
+  should help); high `shared` means similar species share their concepts.
+
+On CUB the sweep also refits the human-attribute baseline at each sparsity.
 
 ## Metrics
 
