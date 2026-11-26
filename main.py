@@ -4,6 +4,7 @@ Usage::
 
     uv run main.py --dataset cub200 --out runs/vit_patch        # patch-level concepts (default)
     uv run main.py --concepts image --out runs/vit_image       # image-level concepts
+    uv run main.py --pool mean --out runs/vit_patch_mean       # classifier on the mean of the patches
     uv run main.py --epochs 0 --ckpt runs/vit_patch/model.pt --out runs/vit_patch   # evaluate only
 
 Each run writes ``model.pt`` (weights and settings, saved every epoch), ``metrics.json``,
@@ -21,7 +22,7 @@ from timm.data import create_transform, resolve_data_config
 from data import make_loaders
 from evaluate import (class_groups, cub_attribute_eval, cub_part_eval, cub_regions, linear_bounds, metrics,
                       predict_splits)
-from model import CONCEPT_LEVELS, ConceptModel, format_rules, losses
+from model import CONCEPT_LEVELS, POOLINGS, ConceptModel, format_rules, losses
 
 NUM_CLASSES = {"cub200": 200, "cifar100": 100}
 DEFAULT_K = {"image": 32, "patch": 8}  # active SAE latents per image / per region
@@ -42,6 +43,8 @@ def parse_args(argv=None):
     p.add_argument("--backbone", default="vit_small_patch14_dinov2.lvd142m", help="any timm model name")
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--no-pretrained", action="store_true")
+    p.add_argument("--pool", default="model", choices=POOLINGS,
+                   help="classifier input: the backbone's own pooling (e.g. CLS token) or the mean of the regions")
     p.add_argument("--concepts", default="patch", choices=CONCEPT_LEVELS,
                    help="SAE on region features (patch) or on the pooled image feature (image)")
     p.add_argument("--n-concepts", type=int, default=1024, help="SAE latents")
@@ -74,7 +77,7 @@ def build(args):
     k = args.k or DEFAULT_K[args.concepts]
     model = ConceptModel(args.backbone, NUM_CLASSES[args.dataset], args.img_size, args.n_concepts, k,
                          args.rules_per_class, args.negation, pretrained=not args.no_pretrained,
-                         level=args.concepts)
+                         level=args.concepts, pool=args.pool)
     cfg = resolve_data_config({"input_size": (3, args.img_size, args.img_size)}, model=model.classifier.net)
     train_loader, test_loader = make_loaders(
         args.dataset, create_transform(**cfg, is_training=True), create_transform(**cfg),

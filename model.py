@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 CONCEPT_LEVELS = ("image", "patch")
+POOLINGS = ("model", "mean")
 
 
 class Classifier(nn.Module):
@@ -33,9 +34,12 @@ class Classifier(nn.Module):
     Attributes:
         net (nn.Module): The timm model.
         num_features (int): Dimension of the pooled and of the region feature vectors.
+        pool (str): How the head's input is pooled: ``"model"`` (the backbone's own pooling, e.g.
+            the CLS token for DINOv2) or ``"mean"`` (the average of the region features, so the
+            decision is a sum of per-region contributions).
     """
 
-    def __init__(self, name, num_classes, img_size=224, pretrained=True):
+    def __init__(self, name, num_classes, img_size=224, pretrained=True, pool="model"):
         """Create the timm model.
 
         Args:
@@ -44,8 +48,15 @@ class Classifier(nn.Module):
             img_size (int): Input size. ViTs are built for it (pretrained position embeddings are
                 resized); CNNs accept any size.
             pretrained (bool): Load pretrained weights.
+            pool (str): ``"model"`` or ``"mean"``, see the class attributes.
+
+        Raises:
+            ValueError: For an unknown ``pool``.
         """
         super().__init__()
+        if pool not in POOLINGS:
+            raise ValueError(f"pool must be one of {POOLINGS}, got {pool!r}")
+        self.pool = pool
         try:
             self.net = timm.create_model(name, pretrained=pretrained, num_classes=num_classes, img_size=img_size)
         except TypeError:  # models without an img_size argument, e.g. CNNs
@@ -60,22 +71,23 @@ class Classifier(nn.Module):
 
         Returns:
             tuple[torch.Tensor, torch.Tensor, tuple[int, int]]: Pooled features ``[B, D]`` (the
-            head's input), region features ``[B, R, D]`` in row-major order, and the region grid
-            ``(rows, cols)`` with ``rows * cols == R``.
+            head's input, see ``pool``), region features ``[B, R, D]`` in row-major order, and the
+            region grid ``(rows, cols)`` with ``rows * cols == R``.
         """
         fmap = self.net.forward_features(x)
-        pooled = self.net.forward_head(fmap, pre_logits=True)
         if fmap.ndim == 4:  # CNN-style feature map
-            if fmap.shape[1] == self.num_features:  # [B, C, H, W]
-                fmap = fmap.permute(0, 2, 3, 1)
-            b, h, w, c = fmap.shape  # now [B, H, W, C], as e.g. Swin returns it
-            return pooled, fmap.reshape(b, h * w, c), (h, w)
-        tokens = fmap[:, getattr(self.net, "num_prefix_tokens", 0):]  # drop CLS / register tokens
-        grid = tuple(getattr(getattr(self.net, "patch_embed", None), "grid_size", None) or ())
-        if len(grid) != 2 or grid[0] * grid[1] != tokens.shape[1]:
-            side = int(round(tokens.shape[1] ** 0.5))
-            grid = (side, tokens.shape[1] // side)
-        return pooled, tokens, grid
+            nchw = fmap.shape[1] == self.num_features
+            regions = (fmap.permute(0, 2, 3, 1) if nchw else fmap)  # [B, H, W, C], as e.g. Swin returns it
+            b, h, w, c = regions.shape
+            regions, grid = regions.reshape(b, h * w, c), (h, w)
+        else:
+            regions = fmap[:, getattr(self.net, "num_prefix_tokens", 0):]  # drop CLS / register tokens
+            grid = tuple(getattr(getattr(self.net, "patch_embed", None), "grid_size", None) or ())
+            if len(grid) != 2 or grid[0] * grid[1] != regions.shape[1]:
+                side = int(round(regions.shape[1] ** 0.5))
+                grid = (side, regions.shape[1] // side)
+        pooled = regions.mean(1) if self.pool == "mean" else self.net.forward_head(fmap, pre_logits=True)
+        return pooled, regions, grid
 
     def head(self, f):
         """Apply the linear head to pooled features ``[B, D]``; returns logits ``[B, classes]``."""
@@ -228,7 +240,7 @@ class ConceptModel(nn.Module):
     """
 
     def __init__(self, backbone, num_classes, img_size=224, n_concepts=1024, k=32,
-                 rules_per_class=1, negation=False, pretrained=True, level="image"):
+                 rules_per_class=1, negation=False, pretrained=True, level="image", pool="model"):
         """Build the three parts.
 
         Args:
@@ -241,15 +253,16 @@ class ConceptModel(nn.Module):
             negation (bool): Allow "not concept" literals.
             pretrained (bool): Load pretrained backbone weights.
             level (str): ``"image"`` or ``"patch"``.
+            pool (str): Pooling of the classifier head's input, see `Classifier`.
 
         Raises:
-            ValueError: For an unknown ``level``.
+            ValueError: For an unknown ``level`` or ``pool``.
         """
         super().__init__()
         if level not in CONCEPT_LEVELS:
             raise ValueError(f"level must be one of {CONCEPT_LEVELS}, got {level!r}")
         self.level = level
-        self.classifier = Classifier(backbone, num_classes, img_size, pretrained)
+        self.classifier = Classifier(backbone, num_classes, img_size, pretrained, pool)
         self.sae = TopKSAE(self.classifier.num_features, n_concepts, k)
         self.rules = RuleLayer(n_concepts, num_classes, rules_per_class, negation)
 
