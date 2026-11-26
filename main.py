@@ -11,7 +11,8 @@
 
 Usage::
 
-    uv run main.py classifier --dataset cub200 --out runs/vit         # --subset Gull Tern: only these groups
+    uv run main.py classifier --dataset cub200 --out runs/vit         # --subset Gull Tern / distinct: CUB subsets
+    uv run main.py classifier --dataset clevr_hans --data-root /path/to/CLEVR-Hans3 --out runs/hans3
     uv run main.py concepts runs/vit --site patch --k 8 --out runs/vit/patch_k8
     uv run main.py rules runs/vit/patch_k8
     uv run main.py ilp runs/vit/patch_k8 --group Gull
@@ -35,7 +36,8 @@ from evaluate import (attended_concepts, attention_weighted_strength, class_grou
                       rule_concepts, rule_metrics, shared_signatures, summaries)
 from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
 
-NUM_CLASSES = {"cub200": 200, "cifar100": 100}
+NUM_CLASSES = {"cub200": 200, "cifar100": 100}  # other datasets: classes found on disk (args.classes)
+DATASETS = ["cub200", "clevr_hans", "folder", "cifar100"]
 DEFAULT_K = {"image": 32, "patch": 8}
 DEFAULT_VIEWS = {"image": 10, "patch": 1}
 COLUMNS = ["features", "n", "per_image", "shared", "linear", "rules/class", "sparsity", "train_fid", "val_fid",
@@ -85,10 +87,14 @@ def make_data(args, classifier):
     """Loaders for the classifier's dataset with its own transforms (see `load_classifier`)."""
     cfg = resolve_data_config({"input_size": (3, args.img_size, args.img_size)}, model=classifier.net)
     classes = getattr(args, "classes", None)
-    train_loader, test_loader = make_loaders(args.dataset, create_transform(**cfg, is_training=True),
-                                             create_transform(**cfg), args.batch_size, args.num_workers,
+    train_tf, eval_tf = create_transform(**cfg, is_training=True), create_transform(**cfg)
+    if args.dataset == "clevr_hans":
+        # scale whole scenes to a square: cropping could cut off objects that define the class, and
+        # flipping would break left/right rules (CLEVR-Hans7), so no augmentation either
+        train_tf = eval_tf = create_transform(**(cfg | {"crop_pct": 1.0, "crop_mode": "squash"}))
+    train_loader, test_loader = make_loaders(args.dataset, train_tf, eval_tf, args.batch_size, args.num_workers,
                                              args.data_root, classes)
-    train_eval = build_dataset(args.dataset, True, create_transform(**cfg), args.data_root, classes)
+    train_eval = build_dataset(args.dataset, True, eval_tf, args.data_root, classes)
     return dict(cfg=cfg, train_loader=train_loader, test_loader=test_loader, train_eval=train_eval)
 
 
@@ -126,9 +132,16 @@ def load_rules(concept_dir):
 def train_classifier(args):
     """Stage 1: train the classifier's head (and optionally the backbone) and save it."""
     dev = device()
-    args.classes = subset_classes(args.data_root or DEFAULT_ROOTS[args.dataset], args.subset) if args.subset else None
+    root = args.data_root or DEFAULT_ROOTS[args.dataset]
     if args.subset:
+        if args.dataset != "cub200":
+            raise SystemExit("--subset is only supported for cub200")
+        args.classes = subset_classes(root, args.subset)
         print(f"class subset: {len(args.classes)} classes ({', '.join(args.classes)})")
+    elif args.dataset in ("clevr_hans", "folder"):
+        args.classes = build_dataset(args.dataset, True, None, args.data_root).classes
+    else:
+        args.classes = None
     classifier = Classifier(args.backbone, n_classes(args), args.img_size, not args.no_pretrained).to(dev)
     data = make_data(args, classifier)
     head = list(classifier.net.get_classifier().parameters())
@@ -357,7 +370,8 @@ def learn_ilp(args):
     dev = next(classifier.parameters()).device
     out_train, out_test = outputs["train"], outputs["test"]
     classes = data["test_loader"].dataset.classes
-    members = [k for k, name in enumerate(classes) if name.split()[-1].lower() == args.group.lower()]
+    members = (list(range(len(classes))) if args.group.lower() == "all" else
+               [k for k, name in enumerate(classes) if name.split()[-1].lower() == args.group.lower()])
     if len(members) < 2:
         raise SystemExit(f"group {args.group!r} has {len(members)} classes; need at least 2")
     train_preds, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
@@ -484,12 +498,13 @@ def parse_args(argv=None):
     sub = p.add_subparsers(dest="stage", required=True)
 
     c = sub.add_parser("classifier", help="train the model to explain")
-    c.add_argument("--dataset", default="cub200", choices=list(NUM_CLASSES))
+    c.add_argument("--dataset", default="cub200", choices=DATASETS)
     c.add_argument("--data-root", default=None)
     c.add_argument("--backbone", default="vit_small_patch14_dinov2.lvd142m", help="any timm model name")
     c.add_argument("--img-size", type=int, default=224)
     c.add_argument("--subset", nargs="+", default=None,
-                   help="CUB only: keep the classes of these groups (last name word, e.g. Gull Tern Warbler)")
+                   help="CUB only: keep these groups (last name word, e.g. Gull Tern), classes (e.g. 'Blue Jay'), "
+                        "or 'distinct' for a set of very different species")
     c.add_argument("--no-pretrained", action="store_true")
     c.add_argument("--epochs", type=int, default=30)
     c.add_argument("--lr", type=float, default=1e-3, help="head learning rate")
@@ -528,7 +543,7 @@ def parse_args(argv=None):
 
     i = sub.add_parser("ilp", help="learn first-order rules over regions with Popper for one class group")
     i.add_argument("concepts", help="folder of a patch-site concept run")
-    i.add_argument("--group", default="Gull", help="class group (last word of the class names)")
+    i.add_argument("--group", default="Gull", help="class group (last word of the class names), or 'all'")
     i.add_argument("--concepts-per-class", type=int, default=5, help="concepts selected per class of the group")
     i.add_argument("--selection", default="causal", choices=["causal", "frequency"],
                    help="select concepts jointly by their effect on the classifier, or by how class-specific they are")

@@ -1,10 +1,19 @@
 """Datasets, loaders and CUB annotation helpers.
 
-Supported datasets are CUB-200-2011 (with its attribute, part and bounding-box annotations,
-which are used for evaluation only) and CIFAR-100. Images are transformed with the model's
-timm transforms, which are passed in by the caller.
+Supported datasets:
+
+* ``cub200``: CUB-200-2011, with its attribute, part and bounding-box annotations (used for
+  evaluation only); class subsets via `subset_classes`.
+* ``clevr_hans``: CLEVR-Hans3 / CLEVR-Hans7 (Stammer et al., 2021), CLEVR scenes whose classes are
+  defined by logical rules over objects, with confounders in the training split.
+* ``folder``: any dataset stored as ``<root>/<train|test>/<class>/<image>``.
+* ``cifar100``.
+
+Images are transformed with the model's timm transforms, which are passed in by the caller.
 """
 
+import difflib
+import re
 from pathlib import Path
 
 import numpy as np
@@ -17,8 +26,103 @@ from torchvision.datasets import CIFAR100
 
 DEFAULT_ROOTS = {
     "cub200": "/home/voigt/data/CUB_200_2011",
+    "clevr_hans": "/home/voigt/data/CLEVR-Hans3",
+    "folder": None,
     "cifar100": "/home/voigt/data/cifar100",
 }
+
+# CUB species that look very different from each other, for showing the method on an easy subset
+DISTINCT_CUB = ["Black footed Albatross", "Red winged Blackbird", "Indigo Bunting", "Painted Bunting", "Cardinal",
+                "American Goldfinch", "Western Grebe", "Ruby throated Hummingbird", "Blue Jay", "Brown Pelican",
+                "Horned Puffin", "Scarlet Tanager", "Pileated Woodpecker"]
+
+
+class ImageList(Dataset):
+    """Images given as a list of files with labels.
+
+    Attributes:
+        paths (list[Path]): Image files.
+        targets (list[int]): 0-based labels.
+        classes (list[str]): Class names.
+        transform (callable | None): Applied to each PIL image.
+    """
+
+    def __init__(self, paths, targets, classes, transform=None):
+        """Store the file list.
+
+        Args:
+            paths (list[Path]): Image files.
+            targets (list[int]): 0-based labels, one per file.
+            classes (list[str]): Class names.
+            transform (callable, optional): Image transform.
+        """
+        self.paths, self.targets, self.classes, self.transform = list(paths), list(targets), list(classes), transform
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, i):
+        """Return ``(image, label)`` for item ``i``."""
+        with Image.open(self.paths[i]) as img:
+            img = img.convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, self.targets[i]
+
+
+def _keep_classes(paths, targets, names, classes):
+    """Restrict ``(paths, targets)`` to ``classes`` (names), relabeled in the given order."""
+    if classes is None:
+        return paths, targets, names
+    label = {names.index(c): i for i, c in enumerate(classes)}
+    kept = [(p, label[t]) for p, t in zip(paths, targets) if t in label]
+    return [p for p, _ in kept], [t for _, t in kept], list(classes)
+
+
+def folder_dataset(root, train, transform=None, classes=None):
+    """A dataset stored as ``<root>/<train|test>/<class>/<image>`` (``val`` if there is no ``test``).
+
+    Args:
+        root (str | Path): Dataset folder.
+        train (bool): Training split if True, test split otherwise.
+        transform (callable, optional): Image transform.
+        classes (list[str], optional): Keep only these classes (folder names), in this order.
+
+    Returns:
+        ImageList: The split.
+    """
+    root = Path(root)
+    split = root / ("train" if train else ("test" if (root / "test").exists() else "val"))
+    names = sorted(d.name for d in split.iterdir() if d.is_dir())
+    suffixes = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    files = [(f, k) for k, name in enumerate(names) for f in sorted((split / name).rglob("*"))
+             if f.suffix.lower() in suffixes]
+    paths, targets, names = _keep_classes([f for f, _ in files], [k for _, k in files], names, classes)
+    return ImageList(paths, targets, names, transform)
+
+
+def clevr_hans_dataset(root, train, transform=None, classes=None):
+    """CLEVR-Hans3 / CLEVR-Hans7 as unpacked from the official archives.
+
+    Images are ``<root>/<train|test>/images/CLEVR_Hans_classid_<k>_<index>.png``; the label is the
+    ``classid`` in the file name. The training split is confounded, the test split is not (see the
+    CLEVR-Hans README); the validation split (confounded like training) is not used.
+
+    Args:
+        root (str | Path): The ``CLEVR-Hans3`` or ``CLEVR-Hans7`` folder.
+        train (bool): Training split if True, test split otherwise.
+        transform (callable, optional): Image transform.
+        classes (list[str], optional): Keep only these classes (``"class 0"``, ...), in this order.
+
+    Returns:
+        ImageList: The split, with classes named ``"class 0"``, ``"class 1"``, ...
+    """
+    split = Path(root) / ("train" if train else "test")
+    files = sorted((split / "images").glob("*.png")) or sorted(split.rglob("*.png"))
+    labels = [int(re.search(r"classid_(\d+)", f.name).group(1)) for f in files]
+    names = [f"class {k}" for k in range(max(labels) + 1)]
+    paths, targets, names = _keep_classes(files, labels, names, classes)
+    return ImageList(paths, targets, names, transform)
 
 
 class CUB200(Dataset):
@@ -88,10 +192,30 @@ def cub_class_names(root):
     return [name.split(".", 1)[-1].replace("_", " ") for name in df["name"]]
 
 
-def subset_classes(root, groups):
-    """CUB classes whose last name word is one of ``groups`` (e.g. ``["Gull", "Tern"]``), in label order."""
-    wanted = {g.lower() for g in groups}
-    return [c for c in cub_class_names(root) if c.split()[-1].lower() in wanted]
+def subset_classes(root, names):
+    """Resolve a CUB class subset.
+
+    Args:
+        root (str | Path): Path to the ``CUB_200_2011`` folder.
+        names (list[str]): Group words (last word of the class names, e.g. ``"Gull"``), full class
+            names (e.g. ``"Blue Jay"``), or ``"distinct"`` for `DISTINCT_CUB`.
+
+    Returns:
+        list[str]: The selected classes, in label order.
+
+    Raises:
+        ValueError: If an entry matches no class (with suggestions).
+    """
+    all_names = cub_class_names(root)
+    wanted = [n for name in names for n in (DISTINCT_CUB if name.lower() == "distinct" else [name])]
+    selected, lower = set(), {c.lower(): c for c in all_names}
+    for name in wanted:
+        hits = [c for c in all_names if c.split()[-1].lower() == name.lower()] or [lower.get(name.lower())]
+        if hits == [None]:
+            close = difflib.get_close_matches(name, all_names, n=3)
+            raise ValueError(f"no CUB class or group {name!r}; did you mean {close}?")
+        selected.update(hits)
+    return [c for c in all_names if c in selected]
 
 
 def load_cub_attributes(root):
@@ -202,23 +326,30 @@ def build_dataset(name, train, transform, root=None, classes=None):
     """Build a dataset by name.
 
     Args:
-        name (str): ``"cub200"`` or ``"cifar100"``.
+        name (str): ``"cub200"``, ``"clevr_hans"``, ``"folder"`` or ``"cifar100"``.
         train (bool): Training split if True, test split otherwise.
         transform (callable): Image transform.
         root (str | Path, optional): Data folder; defaults to ``DEFAULT_ROOTS[name]``.
-        classes (list[str], optional): CUB only: keep only these classes (see `CUB200`).
+        classes (list[str], optional): Keep only these classes (not for CIFAR-100).
 
     Returns:
         torch.utils.data.Dataset: The dataset. Both expose ``.classes`` and ``.transform``.
 
     Raises:
-        ValueError: For an unknown dataset name, or a class subset of CIFAR-100.
+        ValueError: For an unknown dataset name, a class subset of CIFAR-100, or ``folder``
+            without a root.
     """
     root = root or DEFAULT_ROOTS[name]
     if name == "cub200":
         return CUB200(root, train=train, transform=transform, classes=classes)
+    if name == "clevr_hans":
+        return clevr_hans_dataset(root, train, transform, classes)
+    if name == "folder":
+        if root is None:
+            raise ValueError("the folder dataset needs --data-root")
+        return folder_dataset(root, train, transform, classes)
     if classes is not None:
-        raise ValueError("class subsets are only supported for cub200")
+        raise ValueError("class subsets are not supported for cifar100")
     if name == "cifar100":
         return CIFAR100(root, train=train, transform=transform, download=True)
     raise ValueError(f"Unknown dataset {name!r}, expected one of {list(DEFAULT_ROOTS)}")
@@ -234,7 +365,7 @@ def make_loaders(name, train_transform, eval_transform, batch_size=64, num_worke
         batch_size (int): Batch size of both loaders.
         num_workers (int): Loader worker processes.
         root (str | Path, optional): Data folder.
-        classes (list[str], optional): CUB only: keep only these classes.
+        classes (list[str], optional): Keep only these classes.
 
     Returns:
         tuple[DataLoader, DataLoader]: ``(train_loader, test_loader)``; the training loader
