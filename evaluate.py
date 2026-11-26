@@ -97,20 +97,48 @@ def fit_rules(concepts, targets, n_classes, rules_per_class=1, rule_sparsity=0.0
     return _fit(rules, concepts.float(), targets, lambda: rule_sparsity * rules.complexity())
 
 
-def linear_bounds(out_train, out_test, seed=0):
+def linear_fidelity(x_train, targets, x_test, test_targets, n_classes, seed=0):
+    """Fidelity of a linear model from `x` to the classifier's predictions (an upper bound for rules)."""
+    torch.manual_seed(seed)
+    lin = _fit(torch.nn.Linear(x_train.shape[1], n_classes), x_train.float(), targets)
+    with torch.no_grad():
+        return (lin(x_test.float()).argmax(-1) == test_targets).float().mean().item()
+
+
+def linear_bounds(out_train, out_test):
     """Fidelity of a linear model on the SAE activations and on the binary concepts.
 
     Not interpretable, but an upper bound for what can be predicted from them; compare it with
     the rules' fidelity to see whether the SAE, the binarization or the rule form loses most.
     """
     targets, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
-    result = {}
-    for key in ["z", "concepts"]:
-        torch.manual_seed(seed)
-        lin = _fit(torch.nn.Linear(out_train[key].shape[1], out_train["logits"].shape[1]), out_train[key], targets)
-        with torch.no_grad():
-            result[f"linear_fidelity_{key}"] = (lin(out_test[key]).argmax(-1) == test_preds).float().mean().item()
-    return result
+    n_classes = out_train["logits"].shape[1]
+    return {f"linear_fidelity_{key}": linear_fidelity(out_train[key], targets, out_test[key], test_preds, n_classes)
+            for key in ["z", "concepts"]}
+
+
+def merge_concepts(decoder_weight, threshold):
+    """Group concepts whose SAE decoder directions have cosine similarity >= `threshold`
+    (single linkage: connected groups of similar concepts). Such concepts reconstruct nearly the
+    same feature, but TopK lets only some of them fire on a given image.
+
+    `decoder_weight` is the SAE decoder's [features, concepts] weight. Returns a [concepts] tensor
+    of group ids 0..n_groups-1.
+    """
+    w = F.normalize(decoder_weight.detach().float().cpu(), dim=0)
+    similar = (w.T @ w) >= threshold  # includes each concept itself
+    labels = torch.arange(similar.shape[0])
+    while True:  # propagate the smallest label through each connected group
+        new = torch.where(similar, labels[None, :], labels.max() + 1).min(1).values
+        if torch.equal(new, labels):
+            break
+        labels = new
+    return torch.unique(labels, return_inverse=True)[1]
+
+
+def apply_merge(concepts, group_ids):
+    """Merged concept g is on iff any of its member concepts is on (g :- c15.  g :- c427.)."""
+    return ((concepts.float() @ F.one_hot(group_ids).float()) > 0).float()
 
 
 def balanced_accuracy(pred, target):
