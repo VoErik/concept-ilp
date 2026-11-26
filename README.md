@@ -101,20 +101,25 @@ co-occurrence named sea backgrounds after seabird bills.
 ## Stage 4: first-order rules with Popper
 
 `main.py ilp` learns, for one group of similar classes (e.g. the gulls), a Prolog program per
-class with [Popper](https://github.com/logic-and-learning-lab/Popper). Each image becomes facts
-over its attended regions that hold one of a few concepts selected to tell the group's classes
-apart, plus relations between regions:
+class with [Popper](https://github.com/logic-and-learning-lab/Popper). Per class, a few concepts
+are selected (`--concepts-per-class`, default 5): by default those the classifier relies on most,
+measured by removing each concept inside the classifier and recording how much probability the
+class loses on its images (`--selection causal`); alternatively the most class-specific ones
+(`--selection frequency`). Each image becomes facts over its attended regions that hold a
+selected concept, plus relations between regions:
 
 ```prolog
 region(i12, r12_40).  c507(r12_40).  adjacent(r12_40, r12_41).  above(r12_40, r12_73).
 ```
 
 Positives are the training images the classifier assigns to the class, negatives those it assigns
-to the group's other classes. Learned programs look like
+to the group's other classes, each with `--views` (default 4) augmented views labeled by the
+classifier's prediction on that view (cached, shared with the `rules` stage). Learned programs look like
 `western_gull(I) :- region(I, A), c507(A), region(I, B), c12(B), above(A, B).` They are evaluated
 on the test images the classifier assigns to the group (`ilp_fidelity` counts images where no
 program fires as wrong; `ilp_fidelity_fired`, `ilp_coverage`, causal tests as above) and compared
-with the propositional rule layer on the same concepts (`propositional_*`). `--relations` without
+with the propositional rule layer on the same concepts and examples (`propositional_*`, including
+its causal tests). `--relations` without
 values drops the relations, to measure what they add. Output: `ilp_<group>/programs.pl`,
 `metrics.json` and the Popper task folders.
 
