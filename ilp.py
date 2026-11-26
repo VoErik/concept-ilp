@@ -21,6 +21,7 @@ import itertools
 import multiprocessing
 import warnings
 from collections import defaultdict
+from pathlib import Path
 
 import torch
 
@@ -204,7 +205,10 @@ def run_popper(path, timeout=120, max_vars=5, max_body=6, max_rules=2):
     """Run Popper (noisy mode) on a task folder, in a fresh process.
 
     Popper keeps Prolog state between calls in one process (the background knowledge of earlier
-    tasks stays loaded), so every task runs in its own process.
+    tasks stays loaded), so every task runs in its own process. Popper 4.x sometimes fails an
+    internal assertion in its noisy-mode pruning; then the search is retried with fewer variables
+    and literals (which changes its search path), and if that fails too, the class gets an empty
+    program (it never fires).
 
     Args:
         path (Path): Folder written by `write_task`.
@@ -217,8 +221,16 @@ def run_popper(path, timeout=120, max_vars=5, max_body=6, max_rules=2):
         list[list[tuple[str, tuple[int, ...]]]]: The program's clauses, each a list of body
         literals ``(predicate, variables)``; variable 0 is the image. Empty if nothing was found.
     """
-    with multiprocessing.get_context("spawn").Pool(1) as pool:
-        return pool.apply(_popper_worker, (str(path), timeout, max_vars, max_body, max_rules))
+    attempts = list(dict.fromkeys([(max_vars, max_body), (max_vars - 1, max_body - 1), (3, 4)]))
+    for i, (n_vars, n_body) in enumerate(attempts):
+        try:
+            with multiprocessing.get_context("spawn").Pool(1) as pool:
+                return pool.apply(_popper_worker, (str(path), timeout, n_vars, n_body, max_rules))
+        except AssertionError:
+            retry = f"retrying with max_vars={attempts[i + 1][0]}, max_body={attempts[i + 1][1]}" \
+                if i + 1 < len(attempts) else "giving up (empty program)"
+            print(f"  Popper failed an internal assertion on {Path(path).name}; {retry}")
+    return []
 
 
 def clause_holds(clause, regions, cols):

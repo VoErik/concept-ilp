@@ -21,8 +21,26 @@ uv run main.py rules runs/vit/patch_k8
 uv run main.py ilp runs/vit/patch_k8 --group Gull       # optional, see below
 ```
 
-`--subset Gull Tern` in the `classifier` stage restricts CUB to these groups (last word of the
-class names), e.g. to show the method on a smaller problem first.
+## Datasets
+
+- `cub200`: CUB-200-2011. `--subset` restricts it to groups (last word of the class names, e.g.
+  `Gull Tern`), single classes (`"Blue Jay"`) or `distinct`, a preset of 13 very different species
+  (albatross, cardinal, blue jay, pelican, puffin, ...) for showing the method on an easy problem.
+- `clevr_hans`: [CLEVR-Hans3 / CLEVR-Hans7](https://github.com/ml-research/CLEVR-Hans) as unpacked
+  from the official archives (`--data-root` is the `CLEVR-Hans3` folder). Classes are defined by
+  logical rules over objects (CLEVR-Hans3, class 0: a large cube and a large cylinder; 1: a small
+  sphere and a small metal cube; 2: a large blue sphere and a small yellow sphere), and the
+  training split is confounded (class 0's large cube is always gray, class 1's small sphere always
+  metal), the test split is not. So a classifier may learn the confounder, and the explanation
+  should show it. Scenes are scaled to a square without cropping or flipping (which could remove
+  rule objects or break left/right rules), so there is no augmentation: use `--views 0`.
+- `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
+- `cifar100`.
+
+```bash
+uv run main.py classifier --dataset clevr_hans --data-root /path/to/CLEVR-Hans3 --out runs/hans3
+uv run main.py classifier --dataset cub200 --subset distinct --out runs/cub_distinct
+```
 
 Each stage writes to its own folder: `classifier.pt`; `sae.pt` and `outputs.pt` (compact concept
 outputs for the training and test images); `rules.pt`, `rules.pl` and `metrics.json`.
@@ -31,7 +49,7 @@ Google-style docstrings; `main.py -h` and `main.py <stage> -h` list all options.
 
 ## Files
 
-- `data.py`: CUB-200-2011 and CIFAR-100, CUB annotation loaders
+- `data.py`: CUB-200-2011, CLEVR-Hans, image folders and CIFAR-100; CUB annotation loaders
 - `model.py`: classifier with `split` / `finish` at the concept sites, TopK SAE, rule layer
 - `evaluate.py`: concept outputs, feature variants, rule learning and all metrics
 - `main.py`: the stages
@@ -100,7 +118,8 @@ co-occurrence named sea backgrounds after seabird bills.
 
 ## Stage 4: first-order rules with Popper
 
-`main.py ilp` learns, for one group of similar classes (e.g. the gulls), a Prolog program per
+`main.py ilp` learns, for one group of similar classes (e.g. the gulls, `--group Gull`) or for all
+classes of a small dataset (`--group all`, e.g. CLEVR-Hans or a CUB subset), a Prolog program per
 class with [Popper](https://github.com/logic-and-learning-lab/Popper). Per class, a few concepts
 are selected (`--concepts-per-class`, default 5): by default those the classifier relies on most
 (`--selection causal`), chosen greedily: each step adds the concept whose removal inside the
@@ -124,6 +143,9 @@ with the propositional rule layer on the same concepts and examples (`propositio
 its causal tests). `--relations` without
 values drops the relations, to measure what they add. Output: `ilp_<group>/programs.pl`,
 `metrics.json` and the Popper task folders.
+
+Popper 4.x sometimes fails an internal assertion in its noisy mode; the stage then retries that
+class with fewer variables and literals, and leaves it without a program if that fails too.
 
 Popper is an optional dependency: `uv sync --extra ilp`. Its Prolog bridge needs SWI-Prolog
 9.1.12 or newer (e.g. `conda install -c conda-forge swi-prolog`, or the `ppa:swi-prolog/stable`
