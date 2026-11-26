@@ -6,7 +6,7 @@ import torch
 from timm.data import create_transform, resolve_data_config
 
 from data import make_loaders
-from evaluate import cub_attribute_eval, metrics, predict
+from evaluate import cub_attribute_eval, linear_bounds, metrics, predict_splits
 from model import ConceptModel, format_rules, losses
 
 NUM_CLASSES = {"cub200": 200, "cifar100": 100}
@@ -22,7 +22,8 @@ def parse_args(argv=None):
     p.add_argument("--n-concepts", type=int, default=1024, help="SAE latents")
     p.add_argument("--k", type=int, default=16, help="active SAE latents per image")
     p.add_argument("--rules-per-class", type=int, default=1)
-    p.add_argument("--rule-sparsity", type=float, default=0.03, help="penalty on rule length")
+    p.add_argument("--rule-sparsity", type=float, default=0.3, help="penalty on rule length")
+    p.add_argument("--negation", action="store_true", help='allow "not concept" in rules')
     p.add_argument("--epochs", type=int, default=30, help="0 = only evaluate --ckpt")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1e-3, help="classifier head and SAE")
@@ -36,13 +37,26 @@ def parse_args(argv=None):
 
 def build(args):
     model = ConceptModel(args.backbone, NUM_CLASSES[args.dataset], args.img_size, args.n_concepts,
-                         args.k, args.rules_per_class, pretrained=not args.no_pretrained)
+                         args.k, args.rules_per_class, args.negation, pretrained=not args.no_pretrained)
     cfg = resolve_data_config({"input_size": (3, args.img_size, args.img_size)}, model=model.classifier.net)
     train_loader, test_loader = make_loaders(
         args.dataset, create_transform(**cfg, is_training=True), create_transform(**cfg),
         args.batch_size, args.num_workers, args.data_root,
     )
     return model, cfg, train_loader, test_loader
+
+
+def load_run(ckpt_path, device):
+    """Rebuild a trained model and its data from a checkpoint; settings come from the checkpoint.
+
+    Returns (args, model, data_config, train_loader, test_loader).
+    """
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    args = parse_args([])
+    vars(args).update(ckpt["args"])
+    model, cfg, train_loader, test_loader = build(args)
+    model.load_state_dict(ckpt["model"])
+    return args, model.to(device), cfg, train_loader, test_loader
 
 
 def make_optimizer(model, args):
@@ -93,14 +107,14 @@ def main(argv=None):
         print(f"epoch {epoch + 1}/{args.epochs} train", {k: round(v, 4) for k, v in train_losses.items()})
         torch.save({"model": model.state_dict(), "args": vars(args)}, out_dir / "model.pt")
 
-    out_test = predict(model, test_loader, device)
-    test = metrics(out_test, model.rules)
+    out_train, out_test, train_ds = predict_splits(model, test_loader, args, device)
+    test = metrics(out_test, model.rules) | linear_bounds(out_train, out_test)
     print("test", {k: round(v, 4) for k, v in test.items()})
     rules = format_rules(model.rules, getattr(test_loader.dataset, "classes", None))
 
     if args.dataset == "cub200":  # compare with CUB's human attribute annotations
         attr, rules, attr_rules = cub_attribute_eval(
-            model, out_test, test_loader.dataset, device, args.rule_sparsity, args.batch_size, args.num_workers
+            model, out_train, out_test, train_ds, test_loader.dataset, args.rule_sparsity
         )
         print("attributes", {k: round(v, 4) for k, v in attr.items()})
         test.update(attr)

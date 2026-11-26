@@ -10,8 +10,8 @@ image --classifier--> features --head--> logits                  loss: labels
 ```
 
 The SAE never sees labels and the rule learner explains the classifier, not the data.
-Rules are a DNF per class (`class :- c12, c507.`), learned with a differentiable layer and
-evaluated as discrete rules.
+Rules are a DNF per class (`class :- c12, c507.`, optionally with negation `\+ c40`), learned
+with a differentiable layer and evaluated as discrete rules.
 
 ## Files
 
@@ -19,6 +19,7 @@ evaluated as discrete rules.
 - `model.py`: classifier (any timm model, ViT or CNN), TopK SAE, rule layer
 - `main.py`: training and rule export
 - `evaluate.py`: metrics, and the comparison with CUB's human attributes
+- `sweep_rules.py`: refit only the rules of a trained run for a grid of rule settings
 - `viz.py`: image grids for batches, predictions and concepts
 - `sandbox.ipynb`: inspect a trained run
 
@@ -35,8 +36,15 @@ This trains for 30 epochs with a frozen DINOv2 ViT-S/14 at 224 px, then writes `
 - `--img-size 518`
 - `--lr-backbone 1e-5`: fine-tune the backbone (default `0` = frozen)
 - `--n-concepts 1024 --k 16`: SAE size and active concepts per image
-- `--rules-per-class 1`, `--rule-sparsity 0.03` (penalty on rule length)
+- `--rules-per-class 1`, `--rule-sparsity 0.3` (penalty on rule length), `--negation`
 - `--epochs 0 --ckpt runs/cub/model.pt`: evaluate only
+
+To try rule settings without retraining (rules depend only on the concepts and the classifier's
+predictions):
+
+```bash
+uv run sweep_rules.py runs/cub/model.pt
+```
 
 ## Metrics
 
@@ -46,11 +54,16 @@ All rule metrics use the extracted discrete rules.
 - `rule_acc`: rule accuracy
 - `fidelity`: rules agree with the classifier
 - `coverage`: the winning rule is fully satisfied, not just the closest
+- `ambiguity`: number of classes whose rule fully fires, on images where any does (ideal 1)
 - `mean_rule_len`, `sae_fvu` (fraction of variance unexplained), `dead_concepts`
+- `linear_fidelity_z`, `linear_fidelity_concepts`: fidelity of a linear model on the SAE
+  activations and on the binary concepts. These are upper bounds for the rules; comparing them
+  with `fidelity` shows whether the SAE, the binarization or the rule form loses most.
 
 On CUB, the 312 human attribute annotations are used for evaluation only. They are denoised to
 class level as in Koh et al. (2020): an attribute belongs to a class if most of its training
-images have it, keeping attributes that belong to at least 10 classes (112).
+images have it, keeping attributes that belong to at least 10 classes (93 here; the paper's
+slightly different filtering gives 112).
 
 - `concepts_matched`, `rule_concepts_matched`: share of SAE concepts (all / used in rules) whose
   best-matching attribute has balanced accuracy >= 0.75
