@@ -36,11 +36,11 @@ def predict_splits(model, test_loader, args, device):
 
 
 def rule_metrics(rules, concepts, labels, classifier_preds):
-    """Metrics of the extracted (discrete) rules on binary `concepts`."""
-    scores = rules.class_scores(concepts.float())
+    """Metrics of the extracted (discrete) rules on binary `concepts` (computed on the CPU)."""
+    scores = rules.class_scores(concepts.float().to(rules.theta.device)).cpu()
     best, preds = scores.max(-1)
     n_firing = (scores >= 0).sum(-1)
-    lengths = rules.rule_masks().sum(-1)
+    lengths = rules.rule_masks().sum(-1).cpu()
     return dict(
         rule_acc=(preds == labels).float().mean().item(),
         fidelity=(preds == classifier_preds).float().mean().item(),  # rules agree with classifier
