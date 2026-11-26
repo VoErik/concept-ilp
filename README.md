@@ -35,7 +35,7 @@ This trains for 30 epochs with a frozen DINOv2 ViT-S/14 at 224 px, then writes `
 - `--backbone resnet50`: any timm model name
 - `--img-size 518`
 - `--lr-backbone 1e-5`: fine-tune the backbone (default `0` = frozen)
-- `--n-concepts 1024 --k 16`: SAE size and active concepts per image
+- `--n-concepts 1024 --k 32`: SAE size and active concepts per image
 - `--rules-per-class 1`, `--rule-sparsity 0.3` (penalty on rule length), `--negation`
 - `--epochs 0 --ckpt runs/cub/model.pt`: evaluate only
 
@@ -46,6 +46,9 @@ predictions):
 uv run sweep_rules.py runs/cub/model.pt
 ```
 
+On CUB the sweep also refits the human-attribute baseline with each setting, so the two can be
+compared at their own best settings.
+
 ## Metrics
 
 All rule metrics use the extracted discrete rules.
@@ -53,6 +56,9 @@ All rule metrics use the extracted discrete rules.
 - `acc`: classifier accuracy
 - `rule_acc`: rule accuracy
 - `fidelity`: rules agree with the classifier
+- `fidelity_fired`: fidelity on the images where the winning rule fully fires
+- `group_fidelity`: rules and classifier pick classes from the same group (last word of the class
+  name, e.g. "Warbler"); disagreements within a group are between similar species
 - `coverage`: the winning rule is fully satisfied, not just the closest
 - `ambiguity`: number of classes whose rule fully fires, on images where any does (ideal 1)
 - `mean_rule_len`, `sae_fvu` (fraction of variance unexplained), `dead_concepts`

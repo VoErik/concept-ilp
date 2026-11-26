@@ -6,7 +6,7 @@ import torch
 from timm.data import create_transform, resolve_data_config
 
 from data import make_loaders
-from evaluate import cub_attribute_eval, linear_bounds, metrics, predict_splits
+from evaluate import class_groups, cub_attribute_eval, linear_bounds, metrics, predict_splits
 from model import ConceptModel, format_rules, losses
 
 NUM_CLASSES = {"cub200": 200, "cifar100": 100}
@@ -20,7 +20,7 @@ def parse_args(argv=None):
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--no-pretrained", action="store_true")
     p.add_argument("--n-concepts", type=int, default=1024, help="SAE latents")
-    p.add_argument("--k", type=int, default=16, help="active SAE latents per image")
+    p.add_argument("--k", type=int, default=32, help="active SAE latents per image")
     p.add_argument("--rules-per-class", type=int, default=1)
     p.add_argument("--rule-sparsity", type=float, default=0.3, help="penalty on rule length")
     p.add_argument("--negation", action="store_true", help='allow "not concept" in rules')
@@ -108,13 +108,15 @@ def main(argv=None):
         torch.save({"model": model.state_dict(), "args": vars(args)}, out_dir / "model.pt")
 
     out_train, out_test, train_ds = predict_splits(model, test_loader, args, device)
-    test = metrics(out_test, model.rules) | linear_bounds(out_train, out_test)
+    classes = getattr(test_loader.dataset, "classes", None)
+    groups = class_groups(classes) if classes else None
+    test = metrics(out_test, model.rules, groups) | linear_bounds(out_train, out_test)
     print("test", {k: round(v, 4) for k, v in test.items()})
-    rules = format_rules(model.rules, getattr(test_loader.dataset, "classes", None))
+    rules = format_rules(model.rules, classes)
 
     if args.dataset == "cub200":  # compare with CUB's human attribute annotations
         attr, rules, attr_rules = cub_attribute_eval(
-            model, out_train, out_test, train_ds, test_loader.dataset, args.rule_sparsity
+            model, out_train, out_test, train_ds, test_loader.dataset, args.rule_sparsity, groups
         )
         print("attributes", {k: round(v, 4) for k, v in attr.items()})
         test.update(attr)

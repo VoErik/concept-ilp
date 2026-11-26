@@ -35,27 +35,43 @@ def predict_splits(model, test_loader, args, device):
     return predict(model, train_loader, device), predict(model, test_loader, device), train_ds
 
 
-def rule_metrics(rules, concepts, labels, classifier_preds):
-    """Metrics of the extracted (discrete) rules on binary `concepts` (computed on the CPU)."""
+def class_groups(class_names):
+    """Coarse class groups from the last word of each class name, e.g. CUB's "Warbler", "Sparrow"
+    or "Gull". Returns a tensor mapping class index -> group index."""
+    words = [name.split()[-1].lower() for name in class_names]
+    ids = {w: i for i, w in enumerate(dict.fromkeys(words))}
+    return torch.tensor([ids[w] for w in words])
+
+
+def rule_metrics(rules, concepts, labels, classifier_preds, groups=None):
+    """Metrics of the extracted (discrete) rules on binary `concepts` (computed on the CPU).
+    `groups` (from `class_groups`) adds group-level fidelity."""
     scores = rules.class_scores(concepts.float().to(rules.theta.device)).cpu()
     best, preds = scores.max(-1)
+    fired = best >= 0  # the winning rule fully fires, not just comes closest
+    agree = preds == classifier_preds
     n_firing = (scores >= 0).sum(-1)
     lengths = rules.rule_masks().sum(-1).cpu()
-    return dict(
+    m = dict(
         rule_acc=(preds == labels).float().mean().item(),
-        fidelity=(preds == classifier_preds).float().mean().item(),  # rules agree with classifier
-        coverage=(best >= 0).float().mean().item(),  # winning rule fully fires, not just closest
+        fidelity=agree.float().mean().item(),  # rules agree with classifier
+        fidelity_fired=agree[fired].float().mean().nan_to_num().item(),  # ... where the rule fires
+    )
+    if groups is not None:  # rules and classifier pick a class from the same group
+        m["group_fidelity"] = (groups[preds] == groups[classifier_preds]).float().mean().item()
+    return m | dict(
+        coverage=fired.float().mean().item(),
         ambiguity=n_firing[n_firing > 0].float().mean().nan_to_num().item(),  # classes firing (ideal 1)
         mean_rule_len=lengths[lengths > 0].float().mean().nan_to_num().item(),
     )
 
 
-def metrics(out, rules):
+def metrics(out, rules, groups=None):
     preds = out["logits"].argmax(-1)
     f = out["features"]
     return dict(
         acc=(preds == out["labels"]).float().mean().item(),
-        **rule_metrics(rules, out["concepts"], out["labels"], preds),
+        **rule_metrics(rules, out["concepts"], out["labels"], preds, groups),
         sae_fvu=((out["recon"] - f).pow(2).sum() / (f - f.mean(0)).pow(2).sum()).item(),
         dead_concepts=(out["concepts"].sum(0) == 0).sum().item(),
     )
@@ -107,28 +123,41 @@ def balanced_accuracy(pred, target):
     return (tpr + tnr) / 2
 
 
-def cub_attribute_eval(model, out_train, out_test, train_ds, test_ds, rule_sparsity=0.0,
-                       threshold=0.75, min_classes=10):
-    """Compare SAE concepts and rules with CUB's human attributes.
+def cub_attributes(train_ds, test_ds, min_classes=10):
+    """CUB's human attributes, filtered and denoised to class level following Koh et al. (2020):
+    an attribute belongs to a class if most of the class's training images have it, and only
+    attributes that belong to >= `min_classes` classes are kept (93 with our filtering; the paper
+    reports 112).
 
-    Attributes are denoised to class level following Koh et al. (2020): an attribute belongs to a
-    class if most of the class's training images have it, and only attributes that belong to
-    >= `min_classes` classes are kept (93 with our filtering; the paper reports 112).
-
-    Returns (metrics, rules annotated with attribute names, rules learned on human attributes).
+    Returns a dict with `names`, `class_attrs` [classes, attrs], the per-image `train`/`test`
+    attributes, and `seen` (classes that have training images).
     """
     names, image_attrs = load_cub_attributes(test_ds.root)
     n_classes = len(test_ds.classes)
     train_attrs = image_attrs[torch.tensor(train_ds.ids) - 1]
     train_y = torch.tensor(train_ds.targets)
     class_attrs = torch.stack([train_attrs[train_y == k].mean(0) for k in range(n_classes)]) >= 0.5
-    seen = torch.bincount(train_y, minlength=n_classes) > 0  # classes with training images
     keep = class_attrs.sum(0) >= min_classes
     if not keep.any():
         raise ValueError(f"No attribute belongs to >= {min_classes} classes")
-    names = [n for n, k in zip(names, keep) if k]
-    class_attrs = class_attrs[:, keep].float()
-    image_attrs = image_attrs[:, keep]
+    return dict(
+        names=[n for n, k in zip(names, keep) if k],
+        class_attrs=class_attrs[:, keep].float(),
+        train=train_attrs[:, keep],
+        test=image_attrs[torch.tensor(test_ds.ids) - 1][:, keep],
+        seen=torch.bincount(train_y, minlength=n_classes) > 0,
+    )
+
+
+def cub_attribute_eval(model, out_train, out_test, train_ds, test_ds, rule_sparsity=0.0, groups=None,
+                       threshold=0.75):
+    """Compare SAE concepts and rules with CUB's human attributes (see `cub_attributes`).
+
+    Returns (metrics, rules annotated with attribute names, rules learned on human attributes).
+    """
+    attrs = cub_attributes(train_ds, test_ds)
+    names, class_attrs, seen = attrs["names"], attrs["class_attrs"], attrs["seen"]
+    n_classes = len(test_ds.classes)
 
     # 1. Match every SAE concept to the attribute it predicts best on the test set.
     concepts = out_test["concepts"]
@@ -163,10 +192,9 @@ def cub_attribute_eval(model, out_train, out_test, train_ds, test_ds, rule_spars
     #    (the classifier's predictions on the training images). Class-level attributes would leak
     #    the label, so per-image ones are used here.
     attr_rules = fit_rules(
-        train_attrs[:, keep], out_train["logits"].argmax(-1),
+        attrs["train"], out_train["logits"].argmax(-1),
         n_classes, rules.rules_per_class, rule_sparsity, rules.negation,
     )
-    baseline = rule_metrics(attr_rules, image_attrs[torch.tensor(test_ds.ids) - 1],
-                            out_test["labels"], out_test["logits"].argmax(-1))
+    baseline = rule_metrics(attr_rules, attrs["test"], out_test["labels"], out_test["logits"].argmax(-1), groups)
     m.update({f"attr_{k}": v for k, v in baseline.items()})
     return m, named_rules, format_rules(attr_rules, test_ds.classes, names)
