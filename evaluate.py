@@ -384,15 +384,17 @@ def remove_concepts(classifier, sae, site, x, remove):
 
 
 @torch.no_grad()
-def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_preds, fired, winning, device, seed=0):
-    """Causal test of the rules: edit the concepts inside the classifier and watch its decision.
+def intervention_test(classifier, sae, site, loader, out, image_concepts, selected, device, seed=0):
+    """Causal test of an explanation: edit concepts inside the classifier and watch its decision.
 
-    For every test image where a rule of the classifier's predicted class fully fires (and wins),
-    the activations at the concept site are edited and the rest of the classifier is run:
+    For every selected test image (typically: a rule of the classifier's class fully fires and
+    decides), the activations at the concept site are edited and the rest of the classifier is run:
 
-    * necessity: remove the rule's concepts (subtract their SAE contributions, everywhere they are
-      on). Does the classifier change its decision, and how much probability does its class lose?
-    * sufficiency: keep only the rule's concepts (plus the SAE's bias). Does it keep its decision?
+    * necessity: remove the explanation's concepts (subtract their SAE contributions, everywhere
+      they are on). Does the classifier change its decision, and how much probability does its
+      class lose?
+    * sufficiency: keep only the explanation's concepts (plus the SAE's bias). Does it keep its
+      decision?
 
     Both are compared with as many random concepts that are active in the same image, and
     ``sufficiency_all`` keeps all concepts but drops the SAE's reconstruction error.
@@ -403,10 +405,9 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
         site (str): Concept site.
         loader (DataLoader): Unshuffled test loader (the one ``out`` was computed on).
         out (dict): `encode_dataset` output on the test images.
-        concept_mask (torch.Tensor): ``[rules, n_concepts]`` from `rule_concepts`.
-        rule_preds (torch.Tensor): ``[N]`` rule predictions.
-        fired (torch.Tensor): ``[N]`` whether the winning rule fully fires.
-        winning (torch.Tensor): ``[N]`` index of the winning rule (its concepts are tested).
+        image_concepts (torch.Tensor): ``[N, n_concepts]`` bool, each image's explanation concepts
+            (e.g. those of the rule that decided it; see `rule_concepts`).
+        selected (torch.Tensor): ``[N]`` bool, the images to test.
         device (torch.device): Device to run on.
         seed (int): Seed for the random control concepts.
 
@@ -414,12 +415,11 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
         dict[str, float]: ``necessity``, ``necessity_random``, ``sufficiency``,
         ``sufficiency_random``, ``sufficiency_all`` (shares of tested images); ``prob_drop`` /
         ``prob_drop_random``: mean drop of the classifier's probability for its class when the
-        rule's / random concepts are removed (graded necessity, informative even when the
-        decision does not flip); and ``tested_images``.
+        explanation's / random concepts are removed (graded necessity); and ``tested_images``.
     """
     classifier.eval()
     model_preds = out["logits"].argmax(-1)
-    selected = fired & (rule_preds == model_preds)
+    selected = selected.cpu()
     g = torch.Generator().manual_seed(seed)
     keys = ["necessity", "necessity_random", "sufficiency", "sufficiency_random", "sufficiency_all",
             "prob_drop", "prob_drop_random"]
@@ -433,10 +433,10 @@ def intervention_test(classifier, sae, site, loader, out, concept_mask, rule_pre
         acts, ctx = classifier.split(x[local].to(device), site)
         z = sae.encode(acts)
         target = model_preds[ids].to(device)
-        rule = concept_mask[winning[ids]].to(device)
+        rule = image_concepts[ids].to(device)
         active = (z > 0).any(1) if site == "patch" else z > 0
         rand = torch.zeros_like(rule)
-        for i in range(len(ids)):  # as many random active concepts as the rule has
+        for i in range(len(ids)):  # as many random active concepts as the explanation has
             candidates = (active[i] & ~rule[i]).nonzero().flatten().cpu()
             pick = candidates[torch.randperm(len(candidates), generator=g)[: int(rule[i].sum())]]
             rand[i, pick.to(device)] = True

@@ -13,3 +13,11 @@ dependencies = [
     "torch>=2.15.0",
     "torchvision",
 ]
+
+[project.optional-dependencies]
+# Stage 4 (main.py ilp). Popper's Prolog bridge (janus-swi) needs SWI-Prolog >= 9.1.12 installed.
+ilp = [
+    "clingo",
+    "popper-ilp @ git+https://github.com/logic-and-learning-lab/Popper@v4.4.0",
+    "setuptools<81",
+]
