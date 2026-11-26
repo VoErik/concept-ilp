@@ -61,54 +61,68 @@ class TopKSAE(nn.Module):
 
 class RuleLayer(nn.Module):
     """Differentiable DNF over binary concepts: class <- rule_1 OR ... OR rule_R,
-    where each rule is a conjunction of concepts.
+    where each rule is a conjunction of literals (concepts, and with `negation` also "not concept").
 
-    Concept j is in rule r with soft weight w = sigmoid(theta[r, j]). The soft conjunction
-    prod_j (1 - w_j * (1 - c_j)) has, for binary c, the log  -(1 - c) @ softplus(theta).
-    OR over a class's rules is a logsumexp. After training, concept j is in rule r iff w > 0.5.
+    Literal j is in rule r with soft weight w = sigmoid(theta[r, j]). The soft conjunction
+    prod_j (1 - w_j * (1 - l_j)) has, for binary l, the log  -(1 - l) @ softplus(theta).
+    OR over a class's rules is a logsumexp. After training, literal j is in rule r iff w > 0.5.
     """
 
-    def __init__(self, n_concepts, n_classes, rules_per_class=1):
+    def __init__(self, n_concepts, n_classes, rules_per_class=1, negation=False):
         super().__init__()
-        self.n_classes, self.rules_per_class = n_classes, rules_per_class
-        self.theta = nn.Parameter(torch.randn(n_classes * rules_per_class, n_concepts) * 0.5 - 2.0)
+        self.n_concepts, self.n_classes, self.rules_per_class = n_concepts, n_classes, rules_per_class
+        self.negation = negation
+        n_literals = 2 * n_concepts if negation else n_concepts
+        self.theta = nn.Parameter(torch.randn(n_classes * rules_per_class, n_literals) * 0.5 - 2.0)
+
+    def literals(self, c):
+        """Literal j < n_concepts is concept j; literal n_concepts + j is "not concept j"."""
+        return torch.cat([c, 1 - c], -1) if self.negation else c
 
     def _per_class(self, scores):
         return scores.view(-1, self.n_classes, self.rules_per_class)
 
     def forward(self, c):
-        log_and = -(1 - c) @ F.softplus(self.theta).T
+        log_and = -(1 - self.literals(c)) @ F.softplus(self.theta).T
         return self._per_class(log_and).logsumexp(-1)
 
     def rule_masks(self):
+        """[rules, literals] bool: which literals each extracted rule contains."""
         return self.theta > 0
 
     def complexity(self):
-        """Soft number of concepts per rule; penalizing it prefers short rules (Occam's razor)."""
+        """Soft number of literals per rule; penalizing it prefers short rules (Occam's razor)."""
         return torch.sigmoid(self.theta).sum(-1).mean()
 
     @torch.no_grad()
+    def class_scores(self, c):
+        """[B, classes] discrete score of each class's best extracted rule: fewer missing literals
+        is better, ties go to the longer (more specific) rule, empty rules never fire.
+        A score >= 0 means the rule fully fires."""
+        mask = self.rule_masks().float()
+        length = mask.sum(-1)
+        lit = self.literals(c)
+        score = -((1 - lit) @ mask.T) * (lit.shape[1] + 1) + length
+        score = score.masked_fill(length == 0, float("-inf"))
+        return self._per_class(score).max(-1).values
+
+    @torch.no_grad()
     def predict(self, c):
-        """Symbolic prediction with the extracted rules: the class whose rule has the fewest
-        missing concepts wins, ties go to the longer (more specific) rule, empty rules never fire.
+        """Symbolic prediction with the extracted rules: the best-scoring class wins.
 
         Returns (predictions, fired), where fired says whether the winning rule is fully satisfied.
         """
-        mask = self.rule_masks().float()
-        length = mask.sum(-1)
-        score = -((1 - c) @ mask.T) * (c.shape[1] + 1) + length  # >= 0 iff nothing is missing
-        score = score.masked_fill(length == 0, float("-inf"))
-        best, preds = self._per_class(score).max(-1).values.max(-1)
+        best, preds = self.class_scores(c).max(-1)
         return preds, best >= 0
 
 
 class ConceptModel(nn.Module):
     def __init__(self, backbone, num_classes, img_size=224, n_concepts=1024, k=16,
-                 rules_per_class=1, pretrained=True):
+                 rules_per_class=1, negation=False, pretrained=True):
         super().__init__()
         self.classifier = Classifier(backbone, num_classes, img_size, pretrained)
         self.sae = TopKSAE(self.classifier.num_features, n_concepts, k)
-        self.rules = RuleLayer(n_concepts, num_classes, rules_per_class)
+        self.rules = RuleLayer(n_concepts, num_classes, rules_per_class, negation)
 
     def forward(self, x, finetune=False):
         with torch.set_grad_enabled(finetune and self.training):
@@ -132,8 +146,9 @@ def losses(model, out, y, rule_sparsity=0.0):
 
 
 def format_rules(rules, class_names=None, concept_names=None):
-    """One Prolog-style line per non-empty rule, e.g. `laysan_albatross :- c12, c507.`
-    With `concept_names`, each line gets a comment saying what its concepts are."""
+    """One Prolog-style line per non-empty rule, e.g. `laysan_albatross :- c12, \\+ c507.`
+    (`\\+` is Prolog's "not"). With `concept_names`, each line gets a comment naming its concepts."""
+    m = rules.n_concepts
     lines = []
     for r, mask in enumerate(rules.rule_masks().cpu()):
         cls = r // rules.rules_per_class
@@ -141,9 +156,10 @@ def format_rules(rules, class_names=None, concept_names=None):
             continue
         name = class_names[cls] if class_names else f"class{cls}"
         name = "".join(ch if ch.isalnum() else "_" for ch in name.lower())
-        concepts = mask.nonzero().flatten().tolist()
-        line = f"{name} :- {', '.join(f'c{j}' for j in concepts)}."
+        literals = [(j % m, j >= m) for j in mask.nonzero().flatten().tolist()]
+        body = ", ".join(("\\+ " if neg else "") + f"c{j}" for j, neg in literals)
+        line = f"{name} :- {body}."
         if concept_names is not None:
-            line += "  % " + "; ".join(f"c{j} = {concept_names[j]}" for j in concepts)
+            line += "  % " + "; ".join(f"c{j} = {concept_names[j]}" for j, _ in literals)
         lines.append(line)
     return lines
