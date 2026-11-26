@@ -97,6 +97,31 @@ class Classifier(nn.Module):
         fmap = acts.reshape(len(acts), h, w, -1)
         return self.net.forward_head(fmap.permute(0, 3, 1, 2) if nchw else fmap)
 
+    @torch.no_grad()
+    def region_weights(self, acts, ctx):
+        """How much the classifier reads each region at the patch site.
+
+        For ViTs: the CLS token's attention to each patch token in the last block (mean over
+        heads), i.e. how the classification token aggregates the regions. For CNNs: uniform, as the
+        head averages all cells.
+
+        Args:
+            acts (torch.Tensor): ``[B, R, D]`` patch-site activations from `split`.
+            ctx: Context from `split`.
+
+        Returns:
+            torch.Tensor: ``[B, R]`` non-negative weights (ViT: share of the CLS token's attention).
+        """
+        if not self.is_vit:
+            return torch.full(acts.shape[:2], 1 / acts.shape[1], device=acts.device)
+        block, prefix = self.net.blocks[-1], ctx[0]
+        h = block.norm1(torch.cat([prefix, acts], 1))
+        attn = block.attn
+        qkv = attn.qkv(h).reshape(*h.shape[:2], 3, attn.num_heads, -1).permute(2, 0, 3, 1, 4)
+        q, k = attn.q_norm(qkv[0][:, :, :1]), attn.k_norm(qkv[1])  # query: the CLS token only
+        weights = ((q * attn.scale) @ k.transpose(-2, -1)).softmax(-1)  # [B, heads, 1, tokens]
+        return weights.mean(1)[:, 0, prefix.shape[1]:]
+
 
 def grid_of(ctx):
     """Region grid ``(rows, cols)`` from the context `Classifier.split` returns at the patch site."""

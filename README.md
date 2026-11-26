@@ -37,8 +37,9 @@ Google-style docstrings; `main.py -h` and `main.py <stage> -h` list all options.
 
 The rules see binary features built from the concepts (`evaluate.summaries`): `present` (on
 anywhere), `strong_50/25/10` (on above a per-concept threshold exceeded in at most that share of
-training images) and, at the patch site, `extent` (on in at least 1 / 4 / 16 regions). The `rules`
-stage fits rules for every variant and sparsity on 80% of the training images and keeps the one with
+training images) and, at the patch site, `extent` (on in at least 1 / 4 / 16 regions) and
+`attended` (on in a region the classifier reads most: the fewest regions holding half of the ViT's
+CLS-token attention in the last block; for CNNs all regions). The `rules` stage fits rules for every variant and sparsity on 80% of the training images and keeps the one with
 the best fidelity on the other 20%. The sweep is printed and saved in `metrics.json`.
 
 ## Metrics
@@ -49,12 +50,15 @@ Agreement with the classifier (on the test set, with the extracted crisp rules):
 - `fidelity_fired`: fidelity where the winning rule fully fires; `coverage`: share of such images
   (elsewhere the closest rule decides); `ambiguity`: classes whose rule fires, where any does
 - `group_fidelity`: same class group (last word of the class name, e.g. "Warbler")
-- `linear` (sweep): fidelity of a linear model on the same features, an upper bound for rules
+- `linear` (sweep): fidelity of a linear model on the same features, an upper bound for rules;
+  `linear_strength` / `linear_attention_weighted`: the same on concept strengths (strongest region /
+  summed over regions weighted by the classifier's attention)
 
 Do the rules reflect what the classifier uses? On test images where the rule of the classifier's
 class fires, the concept-site activations are edited and the rest of the classifier is run:
 
-- `necessity`: removing the rule's concepts changes the decision
+- `necessity`: removing the rule's concepts changes the decision; `prob_drop`: how much probability
+  the classifier's class loses (graded, informative when evidence is spread over many concepts)
 - `sufficiency`: keeping only the rule's concepts preserves it
 - `_random`: the same with as many random active concepts; `sufficiency_all`: all concepts kept,
   SAE reconstruction error dropped
