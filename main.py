@@ -27,18 +27,19 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from timm.data import create_transform, resolve_data_config
+from timm.data import resolve_data_config
 from torch.utils.data import DataLoader
 
-from data import DEFAULT_ROOTS, build_dataset, make_loaders, subset_classes
-import clevr
-from evaluate import (attended_concepts, attention_weighted_strength, class_accuracy, class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
-                      describe_concepts, encode_dataset, fit_rules, intervention_test, linear_fidelity,
-                      rule_concepts, rule_metrics, shared_signatures, summaries)
+import clevr  # registers clevr_hans
+import cub  # registers cub200
+from data import DATASETS, build_dataset, make_loaders, make_transforms
+from evaluate import (attended_concepts, attention_weighted_strength, class_accuracy, class_concepts, class_groups,
+                      contribution_alignment, describe_concepts, encode_dataset, fit_rules, intervention_test,
+                      linear_fidelity, rule_concepts, rule_metrics, shared_signatures, summaries)
 from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
 
-NUM_CLASSES = {"cub200": 200, "cifar100": 100}  # other datasets: classes found on disk (args.classes)
-DATASETS = ["cub200", "clevr_hans", "folder", "cifar100"]
+# dataset modules with their own evaluation of explanations (``evaluate_explanations``)
+DATASET_MODULES = {"cub200": cub, "clevr_hans": clevr}
 DEFAULT_K = {"image": 32, "patch": 8}
 DEFAULT_VIEWS = {"image": 10, "patch": 1}
 COLUMNS = ["features", "n", "per_image", "shared", "linear", "rules/class", "sparsity", "train_fid", "val_fid",
@@ -53,7 +54,7 @@ def print_row(row):
 
 def n_classes(args):
     """Number of classes of the classifier's task (a class subset if ``args.classes`` is set)."""
-    return len(args.classes) if getattr(args, "classes", None) else NUM_CLASSES[args.dataset]
+    return len(args.classes or build_dataset(args.dataset, True, None, args.data_root).classes)
 
 
 def device():
@@ -87,12 +88,8 @@ def load_classifier(model_dir, dev=None):
 def make_data(args, classifier):
     """Loaders for the classifier's dataset with its own transforms (see `load_classifier`)."""
     cfg = resolve_data_config({"input_size": (3, args.img_size, args.img_size)}, model=classifier.net)
-    classes = getattr(args, "classes", None)
-    train_tf, eval_tf = create_transform(**cfg, is_training=True), create_transform(**cfg)
-    if args.dataset == "clevr_hans":
-        # scale whole scenes to a square: cropping could cut off objects that define the class, and
-        # flipping would break left/right rules (CLEVR-Hans7), so no augmentation either
-        train_tf = eval_tf = create_transform(**(cfg | {"crop_pct": 1.0, "crop_mode": "squash"}))
+    classes = args.classes
+    train_tf, eval_tf = make_transforms(args.dataset, cfg)
     train_loader, test_loader = make_loaders(args.dataset, train_tf, eval_tf, args.batch_size, args.num_workers,
                                              args.data_root, classes)
     train_eval = build_dataset(args.dataset, True, eval_tf, args.data_root, classes)
@@ -131,6 +128,23 @@ def load_rules(concept_dir):
     return rules, ckpt["summary"]
 
 
+def load_ilp(concept_dir, group):
+    """Load the ``ilp`` stage's results for a class group.
+
+    Returns:
+        tuple[dict, dict]: The saved programs (``members``, ``concepts``, ``precision`` and
+        ``programs`` keyed by class index, each a list of clauses of ``(predicate, args)``
+        literals; ``descriptions`` keyed by concept) and the metrics.
+    """
+    folder = Path(concept_dir) / f"ilp_{group.lower()}"
+    saved = json.loads((folder / "programs.json").read_text())
+    saved["programs"] = {int(k): [[(p, tuple(a)) for p, a in clause] for clause in program]
+                         for k, program in saved["programs"].items()}
+    saved["precision"] = {int(k): v for k, v in saved["precision"].items()}
+    saved["descriptions"] = {int(k): v for k, v in saved["descriptions"].items()}
+    return saved, json.loads((folder / "metrics.json").read_text())
+
+
 # --------------------------------------------------------------------------------------------
 # Stages
 # --------------------------------------------------------------------------------------------
@@ -138,16 +152,12 @@ def load_rules(concept_dir):
 def train_classifier(args):
     """Stage 1: train the classifier's head (and optionally the backbone) and save it."""
     dev = device()
-    root = args.data_root or DEFAULT_ROOTS[args.dataset]
+    args.classes = None
     if args.subset:
         if args.dataset != "cub200":
             raise SystemExit("--subset is only supported for cub200")
-        args.classes = subset_classes(root, args.subset)
+        args.classes = cub.subset_classes(args.data_root or DATASETS["cub200"].root, args.subset)
         print(f"class subset: {len(args.classes)} classes ({', '.join(args.classes)})")
-    elif args.dataset in ("clevr_hans", "folder"):
-        args.classes = build_dataset(args.dataset, True, None, args.data_root).classes
-    else:
-        args.classes = None
     classifier = Classifier(args.backbone, n_classes(args), args.img_size, not args.no_pretrained).to(dev)
     data = make_data(args, classifier)
     head = list(classifier.net.get_classifier().parameters())
@@ -270,8 +280,8 @@ def learn_rules(args):
     targets, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
     n_classes = out_train["logits"].shape[1]
     test_ds = data["test_loader"].dataset
-    classes = getattr(test_ds, "classes", None)
-    groups = class_groups(classes) if classes else None
+    classes = test_ds.classes
+    groups = class_groups(classes)
     # hold out 20% of the training images to choose the feature variant and sparsity
     perm = torch.randperm(len(targets), generator=torch.Generator().manual_seed(0))
     fit_idx, val_idx = perm[len(perm) // 5:], perm[:len(perm) // 5]
@@ -331,25 +341,18 @@ def learn_rules(args):
         class_mask = concept_mask.view(n_classes, rules.rules_per_class, -1).any(1)
         metrics |= contribution_alignment(classifier, sae, out_test, class_mask)
 
-    # CUB: where concepts fire, and the same rule learner on human attributes
-    is_cub = hasattr(test_ds, "ids")  # CUB annotations are evaluated if the files are there
-    has_parts = is_cub and (test_ds.root / "parts" / "part_locs.txt").exists()
-    has_attributes = is_cub and (test_ds.root / "attributes" / "image_attribute_labels.txt").exists()
-    parts = None
-    if has_parts and cargs.site == "patch":
-        part_metrics, parts = cub_part_eval(out_test, cub_regions(test_ds, out_test["grid"]), concept_mask.any(0))
-        metrics |= part_metrics
-    descriptions = describe_concepts(out_test, classes, parts) if classes else None
-    if args_dataset(cargs) == "clevr_hans":  # name concepts by objects, compare with the class rules
-        clevr_descriptions, clevr_metrics = clevr.evaluate_explanations(
-            test_ds, out_test, clevr.class_concepts_from_mask(concept_mask, n_classes))
-        descriptions = clevr_descriptions or descriptions
-        metrics |= clevr_metrics
-    if classes and len(classes) <= 20:  # the classifier itself, per class (e.g. shortcut effects)
+    # Dataset-specific: where concepts fire (CUB parts, CLEVR objects), the true class rules (CLEVR-Hans3)
+    descriptions = describe_concepts(out_test, classes)
+    if (module := DATASET_MODULES.get(args_dataset(cargs))) is not None:
+        module_descriptions, module_metrics = module.evaluate_explanations(test_ds, out_test,
+                                                                           class_concepts(concept_mask, n_classes))
+        descriptions = module_descriptions or descriptions
+        metrics |= module_metrics
+    if len(classes) <= 20:  # the classifier itself, per class (e.g. shortcut effects)
         metrics |= {"class_accuracy_train": class_accuracy(out_train, classes),
                     "class_accuracy_test": class_accuracy(out_test, classes)}
-    if has_attributes:
-        attr_train, attr_test, _ = cub_attributes(data["train_eval"], test_ds)
+    if (attributes := cub.attribute_features(data["train_eval"], test_ds)) is not None:  # human-concept baseline
+        attr_train, attr_test, _ = attributes
         attr_rules = fit_rules(attr_train[fit_idx], targets[fit_idx], n_classes, sparsity, args.steps, device=dev)
         metrics |= {f"attr_{k}": v for k, v in rule_metrics(attr_rules, attr_test, out_test["labels"], test_preds,
                                                              groups).items()}
@@ -496,22 +499,25 @@ def learn_ilp(args):
     group_names = {classes[k] for k in members}
     metrics |= {f"class_accuracy_{split}": {name: v for name, v in class_accuracy(out, classes).items() if name in group_names}
                 for split, out in [("train", out_train), ("test", out_test)]}
-    descriptions = None
-    if args_dataset(cargs) == "clevr_hans":  # name concepts by objects, compare with the class rules
+    # Dataset-specific: where concepts fire (CUB parts, CLEVR objects), the true class rules (CLEVR-Hans3)
+    test_ds = data["test_loader"].dataset
+    descriptions = describe_concepts(out_test, classes)
+    if (module := DATASET_MODULES.get(args_dataset(cargs))) is not None:
         base_class_concepts = {members[j]: [concepts[f] for f in rule_masks[j].nonzero().flatten().tolist()]
                                for j in range(len(members))}
-        descriptions, ilp_clevr = clevr.evaluate_explanations(
-            data["test_loader"].dataset, out_test, clevr.class_concepts_from_programs(programs))
-        _, base_clevr = clevr.evaluate_explanations(data["test_loader"].dataset, out_test, base_class_concepts)
-        metrics |= {f"ilp_{k}": v for k, v in ilp_clevr.items()} | {f"propositional_{k}": v for k, v in base_clevr.items()}
-    if descriptions:
-        used = sorted({c for prog in programs.values() for clause in prog for c in
-                       (int(p[1:]) for p, _ in clause if p.startswith("c") and p[1:].isdigit())})
-        lines += [""] + [f"% c{c}: {descriptions[c]}" for c in used]
+        module_descriptions, ilp_m = module.evaluate_explanations(test_ds, out_test, ilp.program_concepts(programs))
+        _, base_m = module.evaluate_explanations(test_ds, out_test, base_class_concepts)
+        descriptions = module_descriptions or descriptions
+        metrics |= {f"ilp_{k}": v for k, v in ilp_m.items()} | {f"propositional_{k}": v for k, v in base_m.items()}
+    used = sorted({c for cs in ilp.program_concepts(programs).values() for c in cs})
+    lines += [""] + [f"% c{c}: {descriptions[c]}" for c in used]
 
     for key, value in metrics.items():
         print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")
     (out_dir / "programs.pl").write_text("\n".join(lines) + "\n")
+    (out_dir / "programs.json").write_text(json.dumps(
+        {"members": members, "concepts": concepts, "precision": {k: float(v) for k, v in precision.items()},
+         "programs": programs, "descriptions": {c: descriptions[c] for c in used}}))
     selection = {classes[k]: ranked for k, ranked in scores.items()}
     (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts, "causal_scores": selection},
                                                      indent=2))
@@ -528,7 +534,7 @@ def parse_args(argv=None):
     sub = p.add_subparsers(dest="stage", required=True)
 
     c = sub.add_parser("classifier", help="train the model to explain")
-    c.add_argument("--dataset", default="cub200", choices=DATASETS)
+    c.add_argument("--dataset", default="cub200", choices=list(DATASETS))
     c.add_argument("--data-root", default=None)
     c.add_argument("--backbone", default="vit_small_patch14_dinov2.lvd142m", help="any timm model name")
     c.add_argument("--img-size", type=int, default=224)

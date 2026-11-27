@@ -1,19 +1,28 @@
-"""CLEVR-Hans evaluation: name concepts by the objects they fire on, and compare explanations with
-the true class rules and the training confounders.
+"""CLEVR-Hans (Stammer et al., 2021): the dataset, and the evaluation of explanations against the
+true class rules and the training confounders.
 
-CLEVR-Hans ships a scene file per split (``<split>/CLEVR_HANS_scenes_<split>.json``) that lists
+CLEVR-Hans3 and CLEVR-Hans7 are CLEVR scenes whose classes are defined by rules over objects
+(e.g. "a large cube and a large cylinder"); in the training split, a class's objects also share a
+confounding attribute (e.g. the cubes of class 0 are gray), which the test split does not have.
+
+Each split ships a scene file per split (``<split>/CLEVR_HANS_scenes_<split>.json``) that lists
 every object of every image with its bounding box, depth and attributes (size, color, material,
 shape). Mapping the objects onto the region grid tells, for each concept, which objects it fires
 on. This is evaluated on the test split, where the confounders are absent, so a concept for
 "large gray cube" can be told apart from one for "large cube".
+
+Importing this module registers the ``clevr_hans`` dataset (see `data.register_dataset`).
 """
 
 import json
-from collections import defaultdict
+import re
 from pathlib import Path
 
 import numpy as np
 import torch
+from timm.data import create_transform
+
+from data import ImageList, keep_classes, register_dataset
 
 ATTRIBUTES = ("size", "color", "material", "shape")
 
@@ -30,11 +39,55 @@ HANS3_CONFOUNDERS = {
 }
 
 
+# --------------------------------------------------------------------------------------------
+# Dataset
+# --------------------------------------------------------------------------------------------
+
+def clevr_hans_dataset(root, train, transform=None, classes=None):
+    """CLEVR-Hans3 / CLEVR-Hans7 as unpacked from the official archives.
+
+    Images are ``<root>/<train|test>/images/CLEVR_Hans_classid_<k>_<index>.png``; the label is the
+    ``classid`` in the file name. The validation split (confounded like training) is not used.
+
+    Args:
+        root (str | Path): The ``CLEVR-Hans3`` or ``CLEVR-Hans7`` folder.
+        train (bool): Training split if True, test split otherwise.
+        transform (callable, optional): Image transform.
+        classes (list[str], optional): Keep only these classes (``"class 0"``, ...), in this order.
+
+    Returns:
+        ImageList: The split, with classes named ``"class 0"``, ``"class 1"``, ...
+    """
+    split = Path(root) / ("train" if train else "test")
+    files = sorted((split / "images").glob("*.png")) or sorted(split.rglob("*.png"))
+    labels = [int(re.search(r"classid_(\d+)", f.name).group(1)) for f in files]
+    names = [f"class {k}" for k in range(max(labels) + 1)]
+    paths, targets, names = keep_classes(files, labels, names, classes)
+    return ImageList(paths, targets, names, transform)
+
+
+def clevr_transforms(cfg):
+    """Scale whole scenes to a square, for training and evaluation alike.
+
+    Cropping could cut off objects that define the class, and flipping would break left/right
+    rules (CLEVR-Hans7), so there is no augmentation either.
+    """
+    tf = create_transform(**(cfg | {"crop_pct": 1.0, "crop_mode": "squash"}))
+    return tf, tf
+
+
+register_dataset("clevr_hans", clevr_hans_dataset, "/home/voigt/data/CLEVR-Hans3", clevr_transforms)
+
+
+# --------------------------------------------------------------------------------------------
+# Scenes: which object each region shows, and what each concept fires on
+# --------------------------------------------------------------------------------------------
+
 def load_scene_objects(dataset):
     """Objects of every image of a CLEVR-Hans split, from its scene file.
 
     Args:
-        dataset (ImageList): A CLEVR-Hans split (see `data.clevr_hans_dataset`).
+        dataset (ImageList): A CLEVR-Hans split (see `clevr_hans_dataset`).
 
     Returns:
         list[list[dict]] | None: Per image (in dataset order) its objects, each with ``bbox``
@@ -126,6 +179,10 @@ def describe_concepts(stats):
     return descriptions
 
 
+# --------------------------------------------------------------------------------------------
+# Comparison with the true class rules
+# --------------------------------------------------------------------------------------------
+
 def _matches(stats, c, spec, threshold):
     """Whether concept c fires mostly on objects with the attribute values in ``spec``."""
     if stats["on_object"][c] < 0.5:
@@ -193,17 +250,3 @@ def evaluate_explanations(test_ds, out_test, class_concepts):
     metrics = compare_with_rules(class_concepts, stats, objects) if len(test_ds.classes) == len(HANS3_RULES) else {}
     return describe_concepts(stats), {f"clevr_{k}": v for k, v in metrics.items()}
 
-
-def class_concepts_from_mask(mask, n_classes):
-    """``{class: [concepts]}`` from a ``[rules, n_concepts]`` mask with rules ordered by class."""
-    per_class = mask.view(n_classes, -1, mask.shape[-1]).any(1)
-    return {k: per_class[k].nonzero().flatten().tolist() for k in range(n_classes)}
-
-
-def class_concepts_from_programs(programs):
-    """``{class: [concepts]}`` from ILP programs (concept predicates are named ``c<index>``)."""
-    result = defaultdict(set)
-    for k, program in programs.items():
-        for clause in program:
-            result[k].update(int(p[1:]) for p, _ in clause if p.startswith("c") and p[1:].isdigit())
-    return {k: sorted(v) for k, v in result.items()}

@@ -34,7 +34,15 @@ uv run main.py ilp runs/vit/patch_k8 --group Gull       # optional, see below
   metal), the test split is not. So a classifier may learn the confounder, and the explanation
   should show it. Scenes are scaled to a square without cropping or flipping (which could remove
   rule objects or break left/right rules), so there is no augmentation: use `--views 0`.
+  Both versions are on TUdatalib (CLEVR-Hans3 ~3 GB, CLEVR-Hans7 ~5.5 GB; links in the CLEVR-Hans
+  repository). CLEVR-Hans7 loads the same way, but the comparison with the true class rules is
+  only implemented for CLEVR-Hans3.
 - `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
+- `cifar100`.
+
+Datasets are registered by name in `data.py` (`register_dataset`); dataset-specific code lives in its
+own module (`cub.py`, `clevr.py`), which registers its dataset and provides `evaluate_explanations`:
+how concepts are described and how explanations are checked against the dataset's annotations.
 
 On CLEVR-Hans (patch site), the `rules` and `ilp` stages name concepts by the objects they fire on,
 using the test split's scene file (object boxes and attributes, see `clevr.py`), e.g.
@@ -49,7 +57,6 @@ the explanations with the true class rules and confounders:
   all such test objects. Well above chance means the explanation exposes the classifier's shortcut.
 - `class_accuracy_train` / `class_accuracy_test` (all small datasets): the classifier per class; on
   CLEVR-Hans the confounded classes drop on the unconfounded test split.
-- `cifar100`.
 
 ```bash
 uv run main.py classifier --dataset clevr_hans --data-root /path/to/CLEVR-Hans3 --out runs/hans3
@@ -57,18 +64,22 @@ uv run main.py classifier --dataset cub200 --subset distinct --out runs/cub_dist
 ```
 
 Each stage writes to its own folder: `classifier.pt`; `sae.pt` and `outputs.pt` (compact concept
-outputs for the training and test images); `rules.pt`, `rules.pl` and `metrics.json`.
-`sandbox.ipynb` shows all results and visualizations for a concept run. Code is documented with
+outputs for the training and test images); `rules.pt`, `rules.pl` and `metrics.json`;
+`ilp_<group>/` with `programs.pl`, `programs.json` and `metrics.json`.
+`sandbox.ipynb` shows all results and visualizations for a concept run; `clevr.ipynb` walks through a
+CLEVR-Hans3 run picture by picture (the shortcut, what the program concepts fire on, the regions each
+clause binds, confounders and causal tests). Code is documented with
 Google-style docstrings; `main.py -h` and `main.py <stage> -h` list all options.
 
 ## Files
 
-- `data.py`: CUB-200-2011, CLEVR-Hans, image folders and CIFAR-100; CUB annotation loaders
+- `data.py`: dataset registry, image folders and CIFAR-100, loaders and transforms
+- `cub.py`: CUB-200-2011, class subsets, annotations, part-based evaluation, attribute baseline
 - `model.py`: classifier with `split` / `finish` at the concept sites, TopK SAE, rule layer
 - `evaluate.py`: concept outputs, feature variants, rule learning and all metrics
 - `main.py`: the stages
 - `ilp.py`: Popper tasks, facts over regions and evaluation of the learned programs
-- `clevr.py`: CLEVR-Hans concept descriptions and comparison with the class rules
+- `clevr.py`: CLEVR-Hans, concept descriptions by objects and comparison with the class rules
 - `viz.py`: plots for data, predictions, concepts and explanations
 
 ## How the rules are chosen
