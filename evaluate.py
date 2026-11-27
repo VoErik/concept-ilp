@@ -6,15 +6,13 @@
   well they reproduce the classifier.
 * `intervention_test`, `remove_concepts`, `contribution_alignment`: do the rules reflect what the
   classifier uses?
-* `cub_*`, `describe_concepts`: where concepts fire on CUB birds, and a human-attribute baseline.
-
-CUB's annotations (attributes, parts, boxes) are used only for evaluation.
+* `describe_concepts`, `class_concepts`: dataset-independent helpers for the dataset modules'
+  evaluations (`cub`, `clevr`).
 """
 
 import torch
 import torch.nn.functional as F
 
-from data import load_cub_attributes, load_cub_boxes, load_cub_parts, to_crop_coords
 from model import RuleLayer, grid_of
 
 STRONG_SHARES = (0.5, 0.25, 0.1)
@@ -492,145 +490,33 @@ def contribution_alignment(classifier, sae, out, concept_mask):
 
 
 # --------------------------------------------------------------------------------------------
-# CUB: where do concepts fire, how to describe them, and a human-attribute baseline
+# Describing explanations
 # --------------------------------------------------------------------------------------------
 
-def cub_regions(dataset, grid, radius=1):
-    """Locate CUB's parts and bird boxes on the region grid of the transformed images.
+def describe_concepts(out, class_names, top=2):
+    """A short, factual description of every concept: the classes it fires on.
 
-    Args:
-        dataset (CUB200): Dataset with the eval transform.
-        grid (tuple[int, int]): Region grid ``(rows, cols)``.
-        radius (int): A region is "at" a part if within ``radius`` cells of the keypoint's cell.
-
-    Returns:
-        dict: ``part_names``; ``part_xy`` ``[N, P, 2]`` keypoints in crop pixels; ``visible``
-        ``[N, P]``; ``near`` ``[N, P, R]`` (region is at the part); ``in_box`` ``[N, R]``
-        (region center inside the bird box).
-    """
-    names, locs = load_cub_parts(dataset.root)
-    ids = torch.tensor(dataset.ids) - 1
-    locs = locs[ids]
-    sizes = dataset.image_sizes()
-    xy, (h, w) = to_crop_coords(locs[..., :2], sizes, dataset.transform)
-    rows, cols = grid
-    visible = (locs[..., 2] > 0) & (xy[..., 0] >= 0) & (xy[..., 0] < w) & (xy[..., 1] >= 0) & (xy[..., 1] < h)
-    part_row = (xy[..., 1] / h * rows).floor()
-    part_col = (xy[..., 0] / w * cols).floor()
-    region_row, region_col = torch.arange(rows * cols) // cols, torch.arange(rows * cols) % cols
-    near = (visible[..., None] & ((part_row[..., None] - region_row).abs() <= radius)
-            & ((part_col[..., None] - region_col).abs() <= radius))
-    boxes = load_cub_boxes(dataset.root)[ids]
-    corners, _ = to_crop_coords(torch.stack([boxes[:, :2], boxes[:, :2] + boxes[:, 2:]], 1), sizes, dataset.transform)
-    cx, cy = (region_col + 0.5) * w / cols, (region_row + 0.5) * h / rows
-    in_box = ((cx >= corners[:, 0, 0:1]) & (cx <= corners[:, 1, 0:1])
-              & (cy >= corners[:, 0, 1:2]) & (cy <= corners[:, 1, 1:2]))
-    return dict(part_names=names, part_xy=xy, visible=visible, near=near, in_box=in_box)
-
-
-def cub_part_eval(out, regions, used, min_images=10, seed=0, chunk=64):
-    """Where do patch concepts fire: on the bird, and at which part?
-
-    For concept c and part p, the hit rate is the share of images (c on somewhere, p visible)
-    where c is on at p. The chance level is the same with the part locations of randomly paired
-    other images. A concept is localized if its best part's hit rate is ``>= 0.5`` and at least
-    twice the chance level.
-
-    Args:
-        out (dict): Patch-site `encode_dataset` output on the dataset of ``regions``.
-        regions (dict): Output of `cub_regions`.
-        used (torch.Tensor): ``[n_concepts]`` bool, the concepts the rules use.
-        min_images (int): Minimum support for a part to be considered.
-        seed (int): Seed of the random pairing.
-        chunk (int): Images processed at once.
-
-    Returns:
-        tuple[dict[str, float], dict]: Metrics ``concepts_on_bird`` / ``rule_concepts_on_bird``
-        (mean share of activations inside the box; all alive / rule concepts),
-        ``on_bird_chance`` (share of regions inside boxes), ``concepts_localized`` /
-        ``rule_concepts_localized``; and per-concept details ``part``, ``hit``, ``chance``,
-        ``on_bird``, ``localized``.
-    """
-    idx, val = out["patch_idx"].long(), out["patch_val"].float()
-    n_images, n_regions, _ = idx.shape
-    m = out["concepts"].shape[1]
-    near, visible, in_box = regions["near"], regions["visible"].float(), regions["in_box"].float()
-    perm = torch.randperm(n_images, generator=torch.Generator().manual_seed(seed))
-    hits = torch.zeros(2, near.shape[1], m)
-    on_box, on_all = torch.zeros(m), torch.zeros(m)
-    for start in range(0, n_images, chunk):
-        sl = slice(start, start + chunk)
-        active = torch.zeros(len(idx[sl]), n_regions, m)
-        active.scatter_add_(-1, idx[sl], (val[sl] > 0).float()).clamp_(max=1)
-        for i, rows in enumerate([torch.arange(n_images)[sl], perm[sl]]):
-            hits[i] += (torch.bmm(near[rows].float(), active) > 0).float().sum(0)
-        on_box += torch.einsum("nr,nrm->m", in_box[sl], active)
-        on_all += active.sum((0, 1))
-    concepts = out["concepts"].float()
-    hit = hits[0] / (visible.T @ concepts).clamp(min=1)
-    chance = hits[1] / (visible[perm].T @ concepts).clamp(min=1)
-    gain = (hit - chance).masked_fill((visible.T @ concepts) < min_images, float("-inf"))
-    best_gain, best_part = gain.max(0)
-    part_hit, part_chance = hit.gather(0, best_part[None])[0], chance.gather(0, best_part[None])[0]
-    valid = best_gain > float("-inf")
-    localized = valid & (part_hit >= 0.5) & (part_hit >= 2 * part_chance)
-    on_bird = on_box / on_all.clamp(min=1)
-    alive = concepts.sum(0) > 0
-    used = used & alive
-    mean = lambda x, sel: x[sel].float().mean().nan_to_num().item()
-    metrics = dict(concepts_on_bird=mean(on_bird, alive), rule_concepts_on_bird=mean(on_bird, used),
-                   on_bird_chance=regions["in_box"].float().mean().item(),
-                   concepts_localized=mean(localized, alive), rule_concepts_localized=mean(localized, used))
-    names = regions["part_names"]
-    details = dict(part=[names[p] if v else None for p, v in zip(best_part.tolist(), valid.tolist())],
-                   hit=part_hit, chance=part_chance, on_bird=on_bird, localized=localized)
-    return metrics, details
-
-
-def describe_concepts(out, class_names, parts=None, top=2):
-    """A short, factual description of every concept.
-
-    Says which classes the concept fires on (share of its test images) and, with part details
-    from `cub_part_eval`, where it fires. No attribute names: matching concepts to attributes by
-    co-occurrence produced misleading names (e.g. sea backgrounds named after seabird bills).
+    Gives the share of the concept's test images per class for its ``top`` classes, e.g.
+    ``"Blue Jay 80%, Cardinal 10%"``. Dataset modules add where a concept fires (`cub`) or
+    describe it by the objects it fires on (`clevr`).
 
     Args:
         out (dict): `encode_dataset` output on the test images.
         class_names (list[str]): Class names.
-        parts (dict, optional): Per-concept details from `cub_part_eval`.
         top (int): Number of classes to name.
 
     Returns:
-        list[str]: One description per concept.
+        list[str]: One description per concept (``"never on"`` for dead concepts).
     """
     concepts = out["concepts"].float()
     per_class = F.one_hot(out["labels"], len(class_names)).float().T @ concepts  # [classes, n_concepts]
     share = per_class / concepts.sum(0).clamp(min=1)
-    values, classes = share.topk(top, dim=0)
-    descriptions = []
-    for c in range(concepts.shape[1]):
-        text = ", ".join(f"{class_names[k]} {v:.0%}" for v, k in zip(values[:, c].tolist(), classes[:, c].tolist()))
-        if parts is not None:
-            where = (f"at {parts['part'][c]} ({parts['hit'][c]:.2f} vs {parts['chance'][c]:.2f})"
-                     if parts["localized"][c] else "not localized")
-            text = f"{where}, {parts['on_bird'][c]:.0%} on bird; {text}"
-        descriptions.append(text if concepts[:, c].any() else "never on")
-    return descriptions
+    values, classes = share.topk(min(top, len(class_names)), dim=0)
+    return [", ".join(f"{class_names[k]} {v:.0%}" for v, k in zip(values[:, c].tolist(), classes[:, c].tolist()))
+            if concepts[:, c].any() else "never on" for c in range(concepts.shape[1])]
 
 
-def cub_attributes(train_ds, test_ds, min_classes=10):
-    """Per-image CUB attributes, filtered as in Koh et al. (2020), for the human-attribute baseline.
-
-    An attribute is kept if most training images of at least ``min_classes`` classes have it
-    (93 attributes with our filtering; the paper reports 112).
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor, list[str]]: ``[N_train, A]`` and ``[N_test, A]`` 0/1
-        attributes, and the attribute names.
-    """
-    names, image_attrs = load_cub_attributes(test_ds.root)
-    train = image_attrs[torch.tensor(train_ds.ids) - 1]
-    y = torch.tensor(train_ds.targets)
-    class_attrs = torch.stack([train[y == k].mean(0) for k in range(len(test_ds.classes))]) >= 0.5
-    keep = class_attrs.sum(0) >= min_classes
-    return train[:, keep], image_attrs[torch.tensor(test_ds.ids) - 1][:, keep], [n for n, k in zip(names, keep) if k]
+def class_concepts(mask, n_classes):
+    """``{class: [concepts]}`` from a ``[rules, n_concepts]`` mask with rules ordered by class."""
+    per_class = mask.view(n_classes, -1, mask.shape[-1]).any(1)
+    return {k: per_class[k].nonzero().flatten().tolist() for k in range(n_classes)}

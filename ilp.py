@@ -233,8 +233,8 @@ def run_popper(path, timeout=120, max_vars=5, max_body=6, max_rules=2):
     return []
 
 
-def clause_holds(clause, regions, cols):
-    """Whether a clause body holds for an image (backtracking over its regions).
+def clause_assignment(clause, regions, cols):
+    """An assignment of regions to a clause's variables that satisfies its body (backtracking).
 
     Args:
         clause (list[tuple[str, tuple[int, ...]]]): Body literals from `run_popper`.
@@ -242,7 +242,8 @@ def clause_holds(clause, regions, cols):
         cols (int): Columns of the region grid.
 
     Returns:
-        bool: True if some assignment of regions to the clause's variables satisfies the body.
+        dict[int, int] | None: Region per region variable (variable index as in the clause), or
+        None if the body does not hold for the image.
     """
     required, binary, variables = defaultdict(set), [], set()
     for pred, args in clause:
@@ -270,12 +271,19 @@ def clause_holds(clause, regions, cols):
             del assignment[v]
         return False
 
-    return search({}, 0)
+    assignment = {}
+    return assignment if search(assignment, 0) else None
 
 
 def program_fires(program, regions, cols):
     """Index of the first clause of ``program`` that holds for an image, or None."""
-    return next((j for j, clause in enumerate(program) if clause_holds(clause, regions, cols)), None)
+    return next((j for j, clause in enumerate(program) if clause_assignment(clause, regions, cols) is not None), None)
+
+
+def program_concepts(programs):
+    """``{class: [concepts]}`` used by ILP programs (concept predicates are named ``c<index>``)."""
+    return {k: sorted({int(p[1:]) for clause in program for p, _ in clause if p.startswith("c") and p[1:].isdigit()})
+            for k, program in programs.items()}
 
 
 def format_program(program, head):
