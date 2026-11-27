@@ -74,6 +74,37 @@ def patch_map(out, concept):
     return ((out["patch_idx"] == concept) * out["patch_val"].float()).sum(-1)
 
 
+def pool_regions(out, factor):
+    """Merge blocks of ``factor x factor`` regions into one region, for a coarser region grid.
+
+    A merged region holds the active concepts of all its cells (``k * factor**2`` slots, empty
+    slots have activation 0) and their summed attention. On a 16 x 16 ViT grid, ``factor=2`` gives
+    8 x 8 regions: an object spans fewer regions, and relations between regions (whose number grows
+    with the square of the regions per image) get far fewer.
+
+    Args:
+        out (dict): `encode_dataset` output.
+        factor (int): Cells per side of a merged region (1: unchanged).
+
+    Returns:
+        dict: ``out`` with ``patch_idx``, ``patch_val``, ``attention`` and ``grid`` replaced.
+    """
+    if factor == 1:
+        return out
+    rows, cols = out["grid"]
+    new_rows, new_cols = -(-rows // factor), -(-cols // factor)
+    cell = torch.arange(rows * cols)
+    target = (cell // cols // factor) * new_cols + cell % cols // factor  # merged region of each cell
+    slot = (cell // cols % factor) * factor + cell % cols % factor  # its place within the merged region
+    n, _, k = out["patch_idx"].shape
+    idx = torch.zeros(n, new_rows * new_cols, factor * factor, k, dtype=out["patch_idx"].dtype)
+    val = torch.zeros(n, new_rows * new_cols, factor * factor, k, dtype=out["patch_val"].dtype)
+    idx[:, target, slot], val[:, target, slot] = out["patch_idx"], out["patch_val"]
+    attention = torch.zeros(n, new_rows * new_cols).index_add_(1, target, out["attention"].float())
+    return out | dict(patch_idx=idx.flatten(2), patch_val=val.flatten(2), attention=attention.to(out["attention"].dtype),
+                      grid=(new_rows, new_cols))
+
+
 def attended_regions(out, mass=ATTENDED_MASS):
     """The regions the classifier reads most: per image, the fewest regions holding ``mass`` of its attention.
 
