@@ -27,7 +27,9 @@ import torch
 
 from evaluate import attended_concepts, attended_regions
 
-RELATIONS = ("adjacent", "above")
+RELATIONS = ("adjacent", "above")  # used by default
+BINARY = ("adjacent", "above", "left")  # relations between two regions
+UNARY = ("left_half", "right_half")  # where a region lies in the image
 
 
 @torch.no_grad()
@@ -142,11 +144,24 @@ def image_regions(out, concepts, indices=None):
 
 
 def relation(name, r1, r2, cols):
-    """Whether region ``r1`` stands in relation ``name`` (``"adjacent"`` / ``"above"``) to ``r2``."""
+    """Whether region ``r1`` stands in relation ``name`` to ``r2``.
+
+    ``adjacent``: neighboring cells (8-neighborhood); ``above``: a higher row; ``left``: a column
+    further left. In CLEVR scenes, "above" also means "behind" (further from the camera).
+    """
     (y1, x1), (y2, x2) = divmod(r1, cols), divmod(r2, cols)
     if name == "adjacent":
         return max(abs(y1 - y2), abs(x1 - x2)) == 1
-    return y1 < y2  # above
+    return y1 < y2 if name == "above" else x1 < x2  # above / left
+
+
+def position(name, r, cols):
+    """Whether region ``r`` lies in the image half ``name`` (``left_half`` / ``right_half``).
+
+    The middle column of an odd-width grid is in neither half.
+    """
+    center = r % cols + 0.5
+    return center < cols / 2 if name == "left_half" else center > cols / 2
 
 
 def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
@@ -160,7 +175,7 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
         neg (list[str]): Names of the negative examples.
         concepts (list[int]): Selected concepts; each becomes a unary predicate ``c<index>/1``.
         cols (int): Columns of the region grid.
-        relations (Sequence[str]): Region relations to provide.
+        relations (Sequence[str]): Region relations (`BINARY`) and positions (`UNARY`) to provide.
     """
     path.mkdir(parents=True, exist_ok=True)
     facts = defaultdict(list)
@@ -169,9 +184,12 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
             facts["region"].append(f"region({i},{i}_r{r}).")
             for c in cs:
                 facts[f"c{c}"].append(f"c{c}({i}_r{r}).")
+            for name in relations:
+                if name in UNARY and position(name, r, cols):
+                    facts[name].append(f"{name}({i}_r{r}).")
         for r1, r2 in itertools.permutations(regions[i], 2):
             for name in relations:
-                if relation(name, r1, r2, cols):
+                if name in BINARY and relation(name, r1, r2, cols):
                     facts[name].append(f"{name}({i}_r{r1},{i}_r{r2}).")
     # only predicates with facts are declared (unused ones could not occur in a rule anyway), so
     # the file is plain facts that both Prolog and clingo (which Popper also uses) can read
@@ -184,7 +202,9 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
         if facts[f"c{c}"]:
             bias += [f"body_pred(c{c},1).", f"type(c{c},(reg,)).", f"direction(c{c},(in,))."]
     for name in relations:
-        if facts[name]:
+        if facts[name] and name in UNARY:
+            bias += [f"body_pred({name},1).", f"type({name},(reg,)).", f"direction({name},(in,))."]
+        elif facts[name]:
             bias += [f"body_pred({name},2).", f"type({name},(reg,reg)).", f"direction({name},(in,in))."]
     (path / "bias.pl").write_text("\n".join(bias) + "\n")
 
@@ -233,6 +253,32 @@ def run_popper(path, timeout=120, max_vars=5, max_body=6, max_rules=2):
     return []
 
 
+def variable_regions(clause, regions, cols):
+    """Per region variable of a clause, the image's regions that satisfy its unary literals.
+
+    These are the regions the variable can be bound to (before the relations are checked).
+
+    Args:
+        clause (list[tuple[str, tuple[int, ...]]]): Body literals from `run_popper`.
+        regions (dict[int, set[int]]): The image's regions and their concepts (`image_regions`).
+        cols (int): Columns of the region grid.
+
+    Returns:
+        dict[int, list[int]]: Regions per variable (variable index as in the clause).
+    """
+    concepts, positions, variables = defaultdict(set), defaultdict(set), set()
+    for pred, args in clause:
+        if pred == "region":
+            variables.add(args[1])
+        elif pred in UNARY:
+            positions[args[0]].add(pred)
+        elif len(args) == 1:
+            concepts[args[0]].add(int(pred[1:]))
+        variables.update(args if pred != "region" else ())
+    return {v: [r for r, cs in regions.items()
+                if concepts[v] <= cs and all(position(p, r, cols) for p in positions[v])] for v in variables}
+
+
 def clause_assignment(clause, regions, cols):
     """An assignment of regions to a clause's variables that satisfies its body (backtracking).
 
@@ -245,17 +291,9 @@ def clause_assignment(clause, regions, cols):
         dict[int, int] | None: Region per region variable (variable index as in the clause), or
         None if the body does not hold for the image.
     """
-    required, binary, variables = defaultdict(set), [], set()
-    for pred, args in clause:
-        if pred == "region":
-            variables.add(args[1])
-        elif len(args) == 1:
-            required[args[0]].add(int(pred[1:]))
-            variables.add(args[0])
-        else:
-            binary.append((pred, *args))
-            variables.update(args)
-    domains = {v: [r for r, cs in regions.items() if required[v] <= cs] for v in variables}
+    domains = variable_regions(clause, regions, cols)
+    binary = [(pred, *args) for pred, args in clause if len(args) == 2 and pred != "region"]
+    variables = list(domains)
     order = sorted(variables, key=lambda v: len(domains[v]))
 
     def search(assignment, depth):

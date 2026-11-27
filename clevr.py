@@ -5,7 +5,7 @@ CLEVR-Hans3 and CLEVR-Hans7 are CLEVR scenes whose classes are defined by rules 
 (e.g. "a large cube and a large cylinder"); in the training split, a class's objects also share a
 confounding attribute (e.g. the cubes of class 0 are gray), which the test split does not have.
 
-Each split ships a scene file per split (``<split>/CLEVR_HANS_scenes_<split>.json``) that lists
+Each split has a scene file (``<split>/CLEVR_HANS_scenes_<split>.json``) that lists
 every object of every image with its bounding box, depth and attributes (size, color, material,
 shape). Mapping the objects onto the region grid tells, for each concept, which objects it fires
 on. This is evaluated on the test split, where the confounders are absent, so a concept for
@@ -26,16 +26,28 @@ from data import ImageList, keep_classes, register_dataset
 
 ATTRIBUTES = ("size", "color", "material", "shape")
 
-# CLEVR-Hans3's class rules (two objects each, as in the generator's Clevr_Hans_GTClasses_3.json)
-HANS3_RULES = {
-    0: [dict(size="large", shape="cube"), dict(size="large", shape="cylinder")],
-    1: [dict(size="small", material="metal", shape="cube"), dict(size="small", shape="sphere")],
-    2: [dict(size="large", color="blue", shape="sphere"), dict(size="small", color="yellow", shape="sphere")],
+# The objects of each class rule, by their attributes (from the generator's
+# Clevr_Hans_GTClasses_<3|7>.json; repeated objects, positions and relations left out), per version
+# (number of classes)
+_LARGE_CUBE, _LARGE_CYLINDER = dict(size="large", shape="cube"), dict(size="large", shape="cylinder")
+_SMALL_METAL_CUBE, _SMALL_SPHERE = dict(size="small", material="metal", shape="cube"), dict(size="small", shape="sphere")
+_BLUE_YELLOW = [dict(size="large", color="blue", shape="sphere"), dict(size="small", color="yellow", shape="sphere")]
+RULES = {
+    3: {0: [_LARGE_CUBE, _LARGE_CYLINDER], 1: [_SMALL_METAL_CUBE, _SMALL_SPHERE], 2: _BLUE_YELLOW},
+    7: {0: [_LARGE_CUBE, _LARGE_CYLINDER],
+        1: [_SMALL_METAL_CUBE, _SMALL_SPHERE],
+        2: [dict(color="cyan"), dict(color="red")],  # a cyan object in front of two red objects
+        3: [dict(size="small", color=c) for c in ("brown", "green", "purple")],  # >= 5 small objects
+        4: [dict(shape="sphere")],  # three spheres in the left half (90% of images: nothing else)
+        5: [dict(material="metal", shape="cylinder")],  # three metal cylinders in the right half
+        6: _BLUE_YELLOW},
 }
-# ... and the training confounders (Clevr_Hans_ConfClasses_3.json): object, attribute, value
-HANS3_CONFOUNDERS = {
-    0: (dict(size="large", shape="cube"), "color", "gray"),
-    1: (dict(size="small", shape="sphere"), "material", "metal"),
+# The training confounders (Clevr_Hans_ConfClasses_<3|7>.json): class, object, attribute, value.
+# In the test split, the confounded object has any value of the attribute.
+_HANS3_CONFOUNDERS = [(0, _LARGE_CUBE, "color", "gray"), (1, _SMALL_SPHERE, "material", "metal")]
+CONFOUNDERS = {
+    3: _HANS3_CONFOUNDERS,
+    7: _HANS3_CONFOUNDERS + [(2, dict(color="cyan"), "shape", "cube"), (2, dict(color="cyan"), "size", "small")],
 }
 
 
@@ -191,43 +203,45 @@ def _matches(stats, c, spec, threshold):
                for a, v in spec.items())
 
 
-def compare_with_rules(class_concepts, stats, objects, threshold=0.5):
-    """Compare each class's explanation with CLEVR-Hans3's class rules and confounders.
+def compare_with_rules(class_concepts, stats, objects, rules, confounders, threshold=0.5):
+    """Compare each class's explanation with the true class rules and the training confounders.
 
     Args:
         class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
         stats (dict): From `concept_objects` (on the test split).
         objects (list[list[dict]]): The test split's objects (`load_scene_objects`).
+        rules (dict[int, list[dict]]): Per class the objects of its rule, e.g. ``RULES[3]``.
+        confounders (list[tuple]): ``(class, object, attribute, value)``, e.g. ``CONFOUNDERS[3]``.
         threshold (float): Share of a concept's object activations an attribute value needs to count.
 
     Returns:
         dict[str, float]: ``rule_objects_found``: share of the true rules' objects (over all
         classes) for which the class's explanation has a matching concept, i.e. one firing mostly
-        on objects with that object's attributes; per confounded class k
-        ``confounder_share_class_k``: for the explanation's concepts that fire mostly on the
+        on objects with that object's attributes; per confounder (class k, value v)
+        ``confounder_share_class_k_v``: for the explanation's concepts that fire mostly on the
         confounded object type (e.g. large cubes), the mean share of the confounder value among
-        their activations (e.g. gray), against ``confounder_chance_class_k``, the share of that
+        their activations (e.g. gray), against ``confounder_chance_class_k_v``, the share of that
         value among all such objects in the test split (where the confounder is absent, so a
         concept that ignores the attribute gets about this share).
     """
     found = total = 0
     result = {}
-    for k, specs in HANS3_RULES.items():
+    for k, specs in rules.items():
         concepts = class_concepts.get(k, [])
         for spec in specs:
             total += 1
             found += any(_matches(stats, c, spec, threshold) for c in concepts)
     result["rule_objects_found"] = found / max(total, 1)
-    for k, (spec, attribute, value) in HANS3_CONFOUNDERS.items():
+    for k, spec, attribute, value in confounders:
         on_type = [c for c in class_concepts.get(k, []) if _matches(stats, c, spec, threshold)]
         if value not in stats["values"][attribute]:
             continue
         v = stats["values"][attribute].index(value)
         share = stats["shares"][attribute][:, v]
         typed = [o for objs in objects for o in objs if all(o[a] == x for a, x in spec.items())]
-        result[f"confounder_share_class_{k}"] = float(share[on_type].mean()) if on_type else float("nan")
-        result[f"confounder_chance_class_{k}"] = (sum(o[attribute] == value for o in typed) / len(typed)
-                                                  if typed else float("nan"))
+        result[f"confounder_share_class_{k}_{value}"] = float(share[on_type].mean()) if on_type else float("nan")
+        result[f"confounder_chance_class_{k}_{value}"] = (sum(o[attribute] == value for o in typed) / len(typed)
+                                                          if typed else float("nan"))
     return result
 
 
@@ -247,6 +261,7 @@ def evaluate_explanations(test_ds, out_test, class_concepts):
     if objects is None or "patch_idx" not in out_test:
         return None, {}
     stats = concept_objects(out_test, objects, out_test["grid"])
-    metrics = compare_with_rules(class_concepts, stats, objects) if len(test_ds.classes) == len(HANS3_RULES) else {}
+    n = len(test_ds.classes)  # 3 or 7: CLEVR-Hans3 or CLEVR-Hans7 (no comparison for class subsets)
+    metrics = compare_with_rules(class_concepts, stats, objects, RULES[n], CONFOUNDERS[n]) if n in RULES else {}
     return describe_concepts(stats), {f"clevr_{k}": v for k, v in metrics.items()}
 
