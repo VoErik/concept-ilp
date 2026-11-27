@@ -1,17 +1,14 @@
-"""The model to explain, the concept extractor and the rule learner.
+"""The model to explain, the concept extractor and the propositional baseline.
 
-* `Classifier`: any timm model with a new linear head. It is the fixed object being explained.
-  `split` runs it up to a *concept site* and `finish` runs the rest, so concepts can be read and
-  edited where the model actually computes with them:
-
-  * ``"image"``: the head's input (pooled features), one vector per image.
-  * ``"patch"``: one vector per image region, on the model's causal path. For ViTs these are the
-    patch tokens entering the last block (the CLS token reads them there); for CNNs the cells
-    of the last feature map (the head pools them).
-
+* `Classifier`: any timm model with a linear head. It is the fixed object being explained; nothing
+  here changes its architecture. `split` runs it up to the *concept site* and `finish` runs the
+  rest (``finish(*split(x))`` equals ``forward(x)`` exactly), so concepts can be read and edited
+  where the model computes with them: one vector per image region, on the model's causal path.
+  For ViTs these are the patch tokens entering the last block (the CLS token reads them there);
+  for CNNs the cells of the last feature map (the head pools them).
 * `TopKSAE`: a sparse autoencoder on the activations at the site; its latents are the concepts.
-* `RuleLayer`: one rule per class, a conjunction of binary features, learned to reproduce the
-  classifier's predictions.
+* `RuleLayer`: rules per class, conjunctions of binary features, learned to reproduce the
+  classifier's predictions (the propositional baseline for the ILP programs).
 """
 
 import timm
@@ -19,15 +16,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-SITES = ("image", "patch")
-
-
 class Classifier(nn.Module):
     """A timm model with a linear head for ``num_classes``.
 
     Attributes:
         net (nn.Module): The timm model.
-        num_features (int): Dimension of the activations at both concept sites.
+        num_features (int): Dimension of the activations at the concept site.
         is_vit (bool): Whether the model is a timm VisionTransformer.
     """
 
@@ -52,19 +46,17 @@ class Classifier(nn.Module):
         """Return logits ``[B, classes]`` for normalized images ``[B, 3, H, W]``."""
         return self.net(x)
 
-    def split(self, x, site):
-        """Run the model up to a concept site.
+    def split(self, x):
+        """Run the model up to the concept site.
 
         Args:
             x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
-            site (str): ``"image"`` or ``"patch"``.
 
         Returns:
-            tuple: ``(acts, ctx)``. ``acts`` is ``[B, D]`` (image) or ``[B, R, D]`` (patch, regions
-            in row-major order); ``ctx`` is what `finish` needs besides ``acts``.
+            tuple: ``(acts, ctx)``. ``acts`` is ``[B, R, D]``, one vector per region (row-major
+            order); ``ctx`` is what `finish` needs besides ``acts``; ``ctx[1]`` is the region grid
+            ``(rows, cols)``.
         """
-        if site == "image":
-            return self.net.forward_head(self.net.forward_features(x), pre_logits=True), None
         if self.is_vit:
             net = self.net
             t = net.norm_pre(net.patch_drop(net._pos_embed(net.patch_embed(x))))
@@ -77,19 +69,16 @@ class Classifier(nn.Module):
         b, h, w, c = cells.shape
         return cells.reshape(b, h * w, c), (nchw, (h, w))
 
-    def finish(self, acts, ctx, site):
-        """Run the rest of the model from (possibly edited) activations at a concept site.
+    def finish(self, acts, ctx):
+        """Run the rest of the model from (possibly edited) activations at the concept site.
 
         Args:
-            acts (torch.Tensor): Activations as returned by `split`.
+            acts (torch.Tensor): ``[B, R, D]`` activations as returned by `split`.
             ctx: Context returned by `split`.
-            site (str): ``"image"`` or ``"patch"``.
 
         Returns:
             torch.Tensor: Logits ``[B, classes]``.
         """
-        if site == "image":
-            return self.net.get_classifier()(acts)
         if self.is_vit:
             t = self.net.blocks[-1](torch.cat([ctx[0], acts], 1))
             return self.net.forward_head(self.net.norm(t))
@@ -99,14 +88,14 @@ class Classifier(nn.Module):
 
     @torch.no_grad()
     def region_weights(self, acts, ctx):
-        """How much the classifier reads each region at the patch site.
+        """How much the classifier reads each region.
 
         For ViTs: the CLS token's attention to each patch token in the last block (mean over
         heads), i.e. how the classification token aggregates the regions. For CNNs: uniform, as the
         head averages all cells.
 
         Args:
-            acts (torch.Tensor): ``[B, R, D]`` patch-site activations from `split`.
+            acts (torch.Tensor): ``[B, R, D]`` activations from `split`.
             ctx: Context from `split`.
 
         Returns:
@@ -123,16 +112,11 @@ class Classifier(nn.Module):
         return weights.mean(1)[:, 0, prefix.shape[1]:]
 
 
-def grid_of(ctx):
-    """Region grid ``(rows, cols)`` from the context `Classifier.split` returns at the patch site."""
-    return ctx[1]
-
-
 class TopKSAE(nn.Module):
     """Sparse autoencoder that keeps the k largest latents per input vector (Gao et al., 2024).
 
     TopK gives exactly k active latents per vector, so "latent > 0" is a natural binary concept.
-    Works on any leading shape, e.g. ``[B, D]`` or ``[B, R, D]``.
+    Works on any leading shape, e.g. ``[N, D]`` or ``[B, R, D]``.
 
     Attributes:
         k (int): Active latents per input vector.
@@ -279,34 +263,3 @@ class RuleLayer(nn.Module):
         self.theta.data[~keep.to(self.theta.device)] = -10.0
         return self
 
-
-def format_rules(rules, atoms, feature_concept, class_names=None, descriptions=None):
-    """Write the extracted rules in Prolog syntax, one line per non-empty rule.
-
-    Args:
-        rules (RuleLayer): Trained rule layer.
-        atoms (list[str]): Prolog atom for every feature, e.g. ``"has(_, c12)"``.
-        feature_concept (torch.Tensor): ``[features]`` concept index of every feature.
-        class_names (list[str], optional): Class names for the rule heads.
-        descriptions (list[str], optional): Description per concept, added as a ``%`` comment.
-
-    Returns:
-        list[str]: Lines such as ``laysan_albatross :- has(_, c12), has(_, c507).  % c12: ...``. Of
-        several features of the same concept only the last is written (features are ordered so
-        that it implies the others, e.g. ``regions(c12, 4)`` implies ``regions(c12, 1)``).
-    """
-    lines = []
-    for r, mask in enumerate(rules.rule_masks().cpu()):
-        if not mask.any():
-            continue
-        k = r // rules.rules_per_class  # several rules of a class become several Prolog clauses
-        name = class_names[k] if class_names else f"class{k}"
-        name = "".join(ch if ch.isalnum() else "_" for ch in name.lower())
-        # one feature per concept: the last, i.e. the strongest of nested ones like regions(c, 1) / regions(c, 4)
-        features = list({int(feature_concept[j]): j for j in mask.nonzero().flatten().tolist()}.values())
-        line = f"{name} :- {', '.join(atoms[j] for j in features)}."
-        if descriptions is not None:
-            concepts = dict.fromkeys(int(feature_concept[j]) for j in features)
-            line += "  % " + "; ".join(f"c{c}: {descriptions[c]}" for c in concepts)
-        lines.append(line)
-    return lines

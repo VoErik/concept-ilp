@@ -145,7 +145,7 @@ def concept_objects(out, objects, grid):
     """For every concept, the attributes of the objects it fires on.
 
     Args:
-        out (dict): Patch-site `evaluate.encode_dataset` output on the split of ``objects``.
+        out (dict): `evaluate.encode_dataset` output on the split of ``objects``.
         objects (list[list[dict]]): From `load_scene_objects`.
         grid (tuple[int, int]): Region grid.
 
@@ -250,15 +250,15 @@ def evaluate_explanations(test_ds, out_test, class_concepts):
 
     Args:
         test_ds (ImageList): CLEVR-Hans test split.
-        out_test (dict): Patch-site `evaluate.encode_dataset` output on it.
+        out_test (dict): `evaluate.encode_dataset` output on it.
         class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
 
     Returns:
         tuple[list[str] | None, dict[str, float]]: Concept descriptions and metrics (prefixed
-        ``clevr_``); ``(None, {})`` without a scene file or for a non-patch output.
+        ``clevr_``); ``(None, {})`` without a scene file.
     """
     objects = load_scene_objects(test_ds)
-    if objects is None or "patch_idx" not in out_test:
+    if objects is None:
         return None, {}
     stats = concept_objects(out_test, objects, out_test["grid"])
     n = len(test_ds.classes)  # 3 or 7: CLEVR-Hans3 or CLEVR-Hans7 (no comparison for class subsets)

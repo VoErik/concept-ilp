@@ -1,7 +1,7 @@
 [project]
 name = "concept-ilp"
 version = "0.1.0"
-description = "Image classifier + sparse autoencoder concepts + rule learning"
+description = "Explain an image classifier with first-order rules (Popper) over its own SAE concepts"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
