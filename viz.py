@@ -26,6 +26,7 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 SERIES_COLORS = ("#257de0", "#f47230", "#00b894")  # categorical slots, always assigned in this order
 TEXT, TEXT_SECONDARY, GRID = "#191919", "#666666", "#e5e5e5"
+WITNESS = "#f47230"  # frame of the regions an ILP clause is bound to (see `show_clause`)
 
 
 def denormalize(images, mean=IMAGENET_MEAN, std=IMAGENET_STD):
@@ -287,12 +288,15 @@ def show_parts(dataset, indices, regions, mean=IMAGENET_MEAN, std=IMAGENET_STD, 
     return show_images(images, titles, ncols=ncols, size=3.0, points=points)
 
 
-def show_clause(dataset, indices, clause, assignments, grid, titles=None, mean=IMAGENET_MEAN, std=IMAGENET_STD,
-                ncols=4, suptitle=None):
-    """Plot images with the regions an ILP clause binds: outlined and labeled by variable.
+def show_clause(dataset, indices, clause, assignments, grid, domains=None, titles=None, mean=IMAGENET_MEAN,
+                std=IMAGENET_STD, ncols=4, suptitle=None):
+    """Plot images with the regions an ILP clause binds.
 
-    Regions that no variable is bound to are darkened. Each bound region is labeled with its
-    variable and the concepts the clause requires there, e.g. ``"A: c10 c60"``.
+    A clause's variables are existential: ``c751(A)`` holds if *some* region A has concept 751, and
+    one satisfying assignment (the witness) suffices. Each witness region gets a thick orange frame
+    and a label with its variable and the predicates the clause requires there, e.g.
+    ``"A: c10 c60"``. With ``domains``, every region a variable could be bound to (its unary
+    literals hold there) stays bright with a thin yellow outline; all other regions are darkened.
 
     Args:
         dataset (Dataset): The dataset the regions were computed on (eval transform).
@@ -301,6 +305,8 @@ def show_clause(dataset, indices, clause, assignments, grid, titles=None, mean=I
         assignments (Sequence[dict[int, int]]): Per image the region of each variable, from
             `ilp.clause_assignment`.
         grid (tuple[int, int]): Region grid ``(rows, cols)``.
+        domains (Sequence[dict[int, list[int]]], optional): Per image the candidate regions of each
+            variable, from `ilp.variable_regions`.
         titles (Sequence[str], optional): One title per image.
         mean (Sequence[float]): Normalization mean.
         std (Sequence[float]): Normalization std.
@@ -318,20 +324,27 @@ def show_clause(dataset, indices, clause, assignments, grid, titles=None, mean=I
     rows, cols = grid
     images = denormalize(torch.stack([dataset[int(i)][0] for i in indices]), mean, std)
     maps = []
-    for assignment in assignments:
-        bound = torch.zeros(rows * cols)
-        bound[list(assignment.values())] = 1
-        maps.append(bound.view(rows, cols))
+    for n, assignment in enumerate(assignments):
+        bright = torch.zeros(rows * cols)
+        bright[list(assignment.values())] = 1
+        for regions in (domains[n].values() if domains is not None else []):
+            bright[list(regions)] = 1
+        maps.append(bright.view(rows, cols))
     fig = show_images(images, titles, ncols=ncols, size=3.0, suptitle=suptitle, maps=maps)
     _, h, w = images[0].shape
+    cell_w, cell_h = w / cols, h / rows
     for ax, assignment in zip(fig.axes, assignments):
         by_region = {}
         for v, r in sorted(assignment.items()):
             by_region.setdefault(r, []).append(f"{names[v]}: {' '.join(sorted(required.get(v, [])))}".strip())
         for r, labels in by_region.items():
             y, x = divmod(r, cols)
-            ax.text((x + 0.5) * w / cols, y * h / rows + 2, "\n".join(labels), ha="center", va="top", fontsize=7,
-                    color=TEXT, bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
+            ax.add_patch(Rectangle((x * cell_w, y * cell_h), cell_w, cell_h, fill=False, edgecolor=WITNESS,
+                                   linewidth=2.5))
+            above = y > 0  # label above the witness, or below it in the first row
+            ax.text((x + 0.5) * cell_w, y * cell_h - 1 if above else (y + 1) * cell_h + 1, "\n".join(labels),
+                    ha="center", va="bottom" if above else "top", fontsize=7, color=TEXT,
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
     return fig
 
 

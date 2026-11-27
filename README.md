@@ -35,8 +35,10 @@ uv run main.py ilp runs/vit/patch_k8 --group Gull       # optional, see below
   should show it. Scenes are scaled to a square without cropping or flipping (which could remove
   rule objects or break left/right rules), so there is no augmentation: use `--views 0`.
   Both versions are on TUdatalib (CLEVR-Hans3 ~3 GB, CLEVR-Hans7 ~5.5 GB; links in the CLEVR-Hans
-  repository). CLEVR-Hans7 loads the same way, but the comparison with the true class rules is
-  only implemented for CLEVR-Hans3.
+  repository). CLEVR-Hans7 adds four classes (a cyan object in front of two red objects,
+  confounded: the cyan object is a small cube in training; five small objects including a brown,
+  a green and a purple one; three spheres in the left half; three metal cylinders in the right
+  half). Give its `ilp` stage `--relations adjacent above left left_half right_half`.
 - `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
 - `cifar100`.
 
@@ -46,15 +48,17 @@ how concepts are described and how explanations are checked against the dataset'
 
 On CLEVR-Hans (patch site), the `rules` and `ilp` stages name concepts by the objects they fire on,
 using the test split's scene file (object boxes and attributes, see `clevr.py`), e.g.
-`c430: large 0.95, gray 0.88, metal 0.61, cube 0.97; 93% on objects`. For CLEVR-Hans3 they compare
-the explanations with the true class rules and confounders:
+`c430: large 0.95, gray 0.88, metal 0.61, cube 0.97; 93% on objects`. For CLEVR-Hans3 and
+CLEVR-Hans7 (all classes) they compare the explanations with the true class rules and confounders
+(`clevr.RULES`, `clevr.CONFOUNDERS`, from the generator's class files):
 
 - `clevr_rule_objects_found`: share of the class rules' objects (e.g. class 0's large cube and
   large cylinder) for which the class's explanation has a concept firing mostly on such objects
-- `clevr_confounder_share_class_0` / `_1`: for explanation concepts firing on the confounded
-  object type (class 0: large cubes; class 1: small spheres), the share of the confounder value
-  (gray; metal) in their activations, against `clevr_confounder_chance_class_*`, its share among
-  all such test objects. Well above chance means the explanation exposes the classifier's shortcut.
+- `clevr_confounder_share_class_<k>_<value>` (`class_0_gray`, `class_1_metal`; CLEVR-Hans7 also
+  `class_2_cube`, `class_2_small`): for explanation concepts firing on the confounded object type
+  (large cubes; small spheres; cyan objects), the share of the confounder value in their
+  activations, against `clevr_confounder_chance_class_<k>_<value>`, its share among all such test
+  objects. Well above chance means the explanation exposes the classifier's shortcut.
 - `class_accuracy_train` / `class_accuracy_test` (all small datasets): the classifier per class; on
   CLEVR-Hans the confounded classes drop on the unconfounded test split.
 
@@ -153,7 +157,8 @@ classifier, together with the concepts chosen so far, costs the class the most p
 images. Choosing jointly also finds concepts that only matter together (redundant evidence).
 Alternatively the most class-specific ones (`--selection frequency`). `group_classifier_accuracy`
 reports how well the classifier itself does on the group, as context. Each image becomes facts over its attended regions that hold a
-selected concept, plus relations between regions:
+selected concept, plus relations between regions (`--relations`, default `adjacent above`; also
+`left`, and the positions `left_half` / `right_half`):
 
 ```prolog
 region(i12, r12_40).  c507(r12_40).  adjacent(r12_40, r12_41).  above(r12_40, r12_73).
@@ -167,8 +172,10 @@ on the test images the classifier assigns to the group (`ilp_fidelity` counts im
 program fires as wrong; `ilp_fidelity_fired`, `ilp_coverage`, causal tests as above) and compared
 with the propositional rule layer on the same concepts and examples (`propositional_*`, including
 its causal tests). `--relations` without
-values drops the relations, to measure what they add. Output: `ilp_<group>/programs.pl`,
-`metrics.json` and the Popper task folders.
+values drops the relations, to measure what they add. Variables are existential and may bind the
+same region; counting objects ("three spheres") is out of reach, since regions are patches, not
+objects. Output: `ilp_<group>/programs.pl`, `programs.json`, `metrics.json` and the Popper task
+folders.
 
 Popper 4.x sometimes fails an internal assertion in its noisy mode; the stage then retries that
 class with fewer variables and literals, and leaves it without a program if that fails too.

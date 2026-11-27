@@ -32,6 +32,7 @@ from torch.utils.data import DataLoader
 
 import clevr  # registers clevr_hans
 import cub  # registers cub200
+import ilp
 from data import DATASETS, build_dataset, make_loaders, make_transforms
 from evaluate import (attended_concepts, attention_weighted_strength, class_accuracy, class_concepts, class_groups,
                       contribution_alignment, describe_concepts, encode_dataset, fit_rules, intervention_test,
@@ -379,8 +380,6 @@ def learn_ilp(args):
     baseline (the rule layer on the same concepts, "on in an attended region") is fit to the same
     images.
     """
-    import ilp
-
     cargs, classifier, sae, data, outputs = load_concepts(args.concepts)
     if cargs.site != "patch":
         raise SystemExit("the ilp stage needs a patch-site concept run")
@@ -586,7 +585,8 @@ def parse_args(argv=None):
     i.add_argument("--min-share", type=float, default=0.05,
                    help="causal selection: test concepts on in attended regions of at least this share of the group's images")
     i.add_argument("--views", type=int, default=4, help="augmented views per training image as extra examples (0 = none)")
-    i.add_argument("--relations", nargs="*", default=["adjacent", "above"], help="region relations (none: no relations)")
+    i.add_argument("--relations", nargs="*", default=list(ilp.RELATIONS), choices=ilp.BINARY + ilp.UNARY,
+                   help="region relations and positions (none: no relations); CLEVR-Hans7: add left left_half right_half")
     i.add_argument("--timeout", type=int, default=120, help="Popper search time per class (seconds)")
     i.add_argument("--max-vars", type=int, default=5)
     i.add_argument("--max-body", type=int, default=6)
