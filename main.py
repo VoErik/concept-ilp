@@ -31,7 +31,8 @@ from timm.data import create_transform, resolve_data_config
 from torch.utils.data import DataLoader
 
 from data import DEFAULT_ROOTS, build_dataset, make_loaders, subset_classes
-from evaluate import (attended_concepts, attention_weighted_strength, class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
+import clevr
+from evaluate import (attended_concepts, attention_weighted_strength, class_accuracy, class_groups, contribution_alignment, cub_attributes, cub_part_eval, cub_regions,
                       describe_concepts, encode_dataset, fit_rules, intervention_test, linear_fidelity,
                       rule_concepts, rule_metrics, shared_signatures, summaries)
 from model import SITES, Classifier, RuleLayer, TopKSAE, format_rules
@@ -114,6 +115,11 @@ def load_concepts(concept_dir, dev=None):
     sae.load_state_dict(ckpt["state"])
     outputs = torch.load(concept_dir / "outputs.pt")
     return args, classifier, sae.to(next(classifier.parameters()).device).eval(), data, outputs
+
+
+def args_dataset(concept_args):
+    """The dataset name of a concept run (read from its classifier's checkpoint)."""
+    return torch.load(Path(concept_args.model) / "classifier.pt", map_location="cpu")["args"]["dataset"]
 
 
 def load_rules(concept_dir):
@@ -334,6 +340,14 @@ def learn_rules(args):
         part_metrics, parts = cub_part_eval(out_test, cub_regions(test_ds, out_test["grid"]), concept_mask.any(0))
         metrics |= part_metrics
     descriptions = describe_concepts(out_test, classes, parts) if classes else None
+    if args_dataset(cargs) == "clevr_hans":  # name concepts by objects, compare with the class rules
+        clevr_descriptions, clevr_metrics = clevr.evaluate_explanations(
+            test_ds, out_test, clevr.class_concepts_from_mask(concept_mask, n_classes))
+        descriptions = clevr_descriptions or descriptions
+        metrics |= clevr_metrics
+    if classes and len(classes) <= 20:  # the classifier itself, per class (e.g. shortcut effects)
+        metrics |= {"class_accuracy_train": class_accuracy(out_train, classes),
+                    "class_accuracy_test": class_accuracy(out_test, classes)}
     if has_attributes:
         attr_train, attr_test, _ = cub_attributes(data["train_eval"], test_ds)
         attr_rules = fit_rules(attr_train[fit_idx], targets[fit_idx], n_classes, sparsity, args.steps, device=dev)
@@ -478,6 +492,22 @@ def learn_ilp(args):
     metrics |= {f"propositional_{k}": v for k, v in intervention_test(
         classifier, sae, cargs.site, data["test_loader"], out_test, base_concepts, base_selected, dev).items()
         if k in ("necessity", "necessity_random", "prob_drop", "prob_drop_random", "tested_images")}
+
+    group_names = {classes[k] for k in members}
+    metrics |= {f"class_accuracy_{split}": {name: v for name, v in class_accuracy(out, classes).items() if name in group_names}
+                for split, out in [("train", out_train), ("test", out_test)]}
+    descriptions = None
+    if args_dataset(cargs) == "clevr_hans":  # name concepts by objects, compare with the class rules
+        base_class_concepts = {members[j]: [concepts[f] for f in rule_masks[j].nonzero().flatten().tolist()]
+                               for j in range(len(members))}
+        descriptions, ilp_clevr = clevr.evaluate_explanations(
+            data["test_loader"].dataset, out_test, clevr.class_concepts_from_programs(programs))
+        _, base_clevr = clevr.evaluate_explanations(data["test_loader"].dataset, out_test, base_class_concepts)
+        metrics |= {f"ilp_{k}": v for k, v in ilp_clevr.items()} | {f"propositional_{k}": v for k, v in base_clevr.items()}
+    if descriptions:
+        used = sorted({c for prog in programs.values() for clause in prog for c in
+                       (int(p[1:]) for p, _ in clause if p.startswith("c") and p[1:].isdigit())})
+        lines += [""] + [f"% c{c}: {descriptions[c]}" for c in used]
 
     for key, value in metrics.items():
         print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")

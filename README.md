@@ -35,6 +35,20 @@ uv run main.py ilp runs/vit/patch_k8 --group Gull       # optional, see below
   should show it. Scenes are scaled to a square without cropping or flipping (which could remove
   rule objects or break left/right rules), so there is no augmentation: use `--views 0`.
 - `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
+
+On CLEVR-Hans (patch site), the `rules` and `ilp` stages name concepts by the objects they fire on,
+using the test split's scene file (object boxes and attributes, see `clevr.py`), e.g.
+`c430: large 0.95, gray 0.88, metal 0.61, cube 0.97; 93% on objects`. For CLEVR-Hans3 they compare
+the explanations with the true class rules and confounders:
+
+- `clevr_rule_objects_found`: share of the class rules' objects (e.g. class 0's large cube and
+  large cylinder) for which the class's explanation has a concept firing mostly on such objects
+- `clevr_confounder_share_class_0` / `_1`: for explanation concepts firing on the confounded
+  object type (class 0: large cubes; class 1: small spheres), the share of the confounder value
+  (gray; metal) in their activations, against `clevr_confounder_chance_class_*`, its share among
+  all such test objects. Well above chance means the explanation exposes the classifier's shortcut.
+- `class_accuracy_train` / `class_accuracy_test` (all small datasets): the classifier per class; on
+  CLEVR-Hans the confounded classes drop on the unconfounded test split.
 - `cifar100`.
 
 ```bash
@@ -54,6 +68,7 @@ Google-style docstrings; `main.py -h` and `main.py <stage> -h` list all options.
 - `evaluate.py`: concept outputs, feature variants, rule learning and all metrics
 - `main.py`: the stages
 - `ilp.py`: Popper tasks, facts over regions and evaluation of the learned programs
+- `clevr.py`: CLEVR-Hans concept descriptions and comparison with the class rules
 - `viz.py`: plots for data, predictions, concepts and explanations
 
 ## How the rules are chosen
