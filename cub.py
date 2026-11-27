@@ -1,8 +1,7 @@
-"""CUB-200-2011: the dataset, class subsets, annotations, and the CUB-specific evaluation.
+"""CUB-200-2011: the dataset, class subsets, annotations, and the part-based evaluation.
 
 CUB ships per-image annotations that are used for evaluation only: 15 part keypoints (where do
-concepts fire on the bird?), a bounding box (do they fire on the bird at all?) and 312 crowd-sourced
-attributes (a human-concept baseline for the rule learner).
+concepts fire on the bird?) and a bounding box (do they fire on the bird at all?).
 
 Importing this module registers the ``cub200`` dataset (see `data.register_dataset`).
 """
@@ -135,40 +134,6 @@ def has_parts(dataset):
     return isinstance(dataset, CUB200) and (dataset.root / "parts" / "part_locs.txt").exists()
 
 
-def has_attributes(dataset):
-    """Whether the attribute annotations of a CUB split are on disk."""
-    return isinstance(dataset, CUB200) and (dataset.root / "attributes" / "image_attribute_labels.txt").exists()
-
-
-def load_attributes(root):
-    """Load CUB's 312 per-image attribute annotations (crowd-sourced and noisy).
-
-    Args:
-        root (str | Path): Path to the ``CUB_200_2011`` folder.
-
-    Returns:
-        tuple[list[str], torch.Tensor]: Attribute names such as ``"has_bill_shape::dagger"``, and a
-        ``[n_images, 312]`` 0/1 tensor where row ``id - 1`` belongs to CUB image ``id``.
-
-    Raises:
-        FileNotFoundError: If ``attributes.txt`` is in none of the usual places.
-    """
-    root = Path(root)
-    # attributes.txt ships next to the CUB_200_2011 folder in the official archive
-    candidates = [root / "attributes.txt", root / "attributes" / "attributes.txt", root.parent / "attributes.txt"]
-    names_file = next((p for p in candidates if p.exists()), None)
-    if names_file is None:
-        raise FileNotFoundError(f"attributes.txt not found in any of {candidates}")
-    names = [line.split(maxsplit=1)[1] for line in names_file.read_text().splitlines() if line.strip()]
-
-    # Parsed by hand: a few lines in this file have extra columns, which pandas rejects.
-    with open(root / "attributes" / "image_attribute_labels.txt") as f:
-        rows = np.array([line.split()[:3] for line in f if line.strip()], dtype=np.int64)
-    labels = torch.zeros(rows[:, 0].max(), len(names))
-    labels[rows[:, 0] - 1, rows[:, 1] - 1] = torch.from_numpy(rows[:, 2]).float()
-    return names, labels
-
-
 def load_parts(root):
     """Load CUB's 15 part keypoints per image (beak, crown, left wing, ...).
 
@@ -245,7 +210,7 @@ def to_crop_coords(points, image_sizes, transform):
 
 
 # --------------------------------------------------------------------------------------------
-# Evaluation: where do concepts fire, and a human-attribute baseline
+# Evaluation: where do concepts fire?
 # --------------------------------------------------------------------------------------------
 
 def part_regions(dataset, grid, radius=1):
@@ -290,7 +255,7 @@ def part_eval(out, regions, used, min_images=10, seed=0, chunk=64):
     twice the chance level.
 
     Args:
-        out (dict): Patch-site `evaluate.encode_dataset` output on the dataset of ``regions``.
+        out (dict): `evaluate.encode_dataset` output on the dataset of ``regions``.
         regions (dict): Output of `part_regions`.
         used (torch.Tensor): ``[n_concepts]`` bool, the concepts the explanation uses.
         min_images (int): Minimum support for a part to be considered.
@@ -370,31 +335,12 @@ def evaluate_explanations(test_ds, out_test, class_concepts):
 
     Returns:
         tuple[list[str] | None, dict[str, float]]: Concept descriptions and the `part_eval`
-        metrics; ``(None, {})`` without part annotations or for a non-patch output.
+        metrics; ``(None, {})`` without part annotations.
     """
-    if not has_parts(test_ds) or "patch_idx" not in out_test:
+    if not has_parts(test_ds):
         return None, {}
     used = torch.zeros(out_test["concepts"].shape[1], dtype=torch.bool)
     used[[c for cs in class_concepts.values() for c in cs]] = True
     metrics, parts = part_eval(out_test, part_regions(test_ds, out_test["grid"]), used)
     return describe_parts(out_test, test_ds.classes, parts), metrics
 
-
-def attribute_features(train_ds, test_ds, min_classes=10):
-    """Per-image CUB attributes, filtered as in Koh et al. (2020), for the human-attribute baseline.
-
-    An attribute is kept if most training images of at least ``min_classes`` classes have it
-    (93 attributes with our filtering; the paper reports 112).
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor, list[str]] | None: ``[N_train, A]`` and ``[N_test, A]``
-        0/1 attributes and the attribute names; None without attribute annotations.
-    """
-    if not has_attributes(test_ds):
-        return None
-    names, image_attrs = load_attributes(test_ds.root)
-    train = image_attrs[torch.tensor(train_ds.ids) - 1]
-    y = torch.tensor(train_ds.targets)
-    class_attrs = torch.stack([train[y == k].mean(0) for k in range(len(test_ds.classes))]) >= 0.5
-    keep = class_attrs.sum(0) >= min_classes
-    return train[:, keep], image_attrs[torch.tensor(test_ds.ids) - 1][:, keep], [n for n, k in zip(names, keep) if k]

@@ -1,9 +1,9 @@
-"""Stage 4: learn first-order rules over regions with Popper, for one group of similar classes.
+"""Stage 3: learn first-order rules over regions with Popper, for a group of classes.
 
 Each image becomes a set of facts over its *attended* regions (the regions the classifier reads
 most, see `evaluate.attended_regions`) that hold at least one selected concept::
 
-    region(i12, r12_40).   c507(r12_40).   adjacent(r12_40, r12_41).   above(r12_40, r12_73).
+    region(i12, i12_r40).   c507(i12_r40).   adjacent(i12_r40, i12_r41).   above(i12_r40, i12_r73).
 
 For every class of the group, Popper (Cropper & Morel, 2021) learns a program for ``target(I)``
 from the training images the classifier assigns to that class (positives) against the other
@@ -37,7 +37,7 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
                     device=None):
     """Concepts the classifier relies on for each class of a group, selected jointly by removing them.
 
-    Removing a concept means subtracting its SAE contribution from the patch-site activations
+    Removing a concept means subtracting its SAE contribution from the concept-site activations
     wherever it is on, then running the rest of the classifier. Per class k, concepts are chosen
     greedily: each step adds the candidate whose removal, together with the concepts chosen so far,
     lowers the classifier's probability for k the most (mean over the images it assigns to k).
@@ -46,7 +46,7 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
 
     Args:
         classifier (Classifier): The model being explained.
-        sae (TopKSAE): Patch-site SAE.
+        sae (TopKSAE): The SAE that defines the concepts.
         dataset (Dataset): Training images with the eval transform.
         indices (list[int]): The group's images in ``dataset``.
         preds (torch.Tensor): Classifier predictions for all of ``dataset``.
@@ -71,8 +71,8 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
         chunks = []  # per chunk of the class's images: what the greedy search needs, kept on the device
         for start in range(0, len(own), batch_size):
             ids = own[start:start + batch_size]
-            acts, ctx = classifier.split(torch.stack([dataset[i][0] for i in ids]).to(device), "patch")
-            p_before = classifier.finish(acts, ctx, "patch").softmax(-1)[:, k]
+            acts, ctx = classifier.split(torch.stack([dataset[i][0] for i in ids]).to(device))
+            p_before = classifier.finish(acts, ctx).softmax(-1)[:, k]
             chunks.append(dict(acts=acts, ctx=ctx, z=sae.encode(acts), p_before=p_before,
                                removed=torch.zeros_like(acts)))
         chosen = []
@@ -82,7 +82,7 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
                 if c in [cc for cc, _ in chosen]:
                     continue
                 drop = sum((ch["p_before"] - classifier.finish(
-                    ch["acts"] - ch["removed"] - ch["z"][..., c:c + 1] * weights[:, c], ch["ctx"], "patch"
+                    ch["acts"] - ch["removed"] - ch["z"][..., c:c + 1] * weights[:, c], ch["ctx"]
                 ).softmax(-1)[:, k]).sum().item() for ch in chunks) / len(own)
                 if drop > best[1]:
                     best = (c, drop)
@@ -122,7 +122,7 @@ def image_regions(out, concepts, indices=None):
     """Per image, its attended regions holding selected concepts: ``{region: set(concepts)}``.
 
     Args:
-        out (dict): Patch-site `evaluate.encode_dataset` output.
+        out (dict): `evaluate.encode_dataset` output.
         concepts (list[int]): Selected concept indices.
         indices (Iterable[int], optional): Images to describe (default: all).
 
@@ -316,6 +316,27 @@ def clause_assignment(clause, regions, cols):
 def program_fires(program, regions, cols):
     """Index of the first clause of ``program`` that holds for an image, or None."""
     return next((j for j, clause in enumerate(program) if clause_assignment(clause, regions, cols) is not None), None)
+
+
+def decide(programs, precision, regions, cols):
+    """Which program decides an image.
+
+    Args:
+        programs (dict[int, list]): Per class its program (from `run_popper`).
+        precision (dict[int, float]): Per class its program's training precision; if several
+            programs fire, the most precise one decides.
+        regions (dict[int, set[int]]): The image's regions and their concepts (`image_regions`).
+        cols (int): Columns of the region grid.
+
+    Returns:
+        tuple[int, int, int] | None: ``(class, clause index, number of programs that fire)``, or
+        None if no program fires.
+    """
+    firing = {k: j for k, program in programs.items() if (j := program_fires(program, regions, cols)) is not None}
+    if not firing:
+        return None
+    k = max(firing, key=precision.get)
+    return k, firing[k], len(firing)
 
 
 def program_concepts(programs):
