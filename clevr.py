@@ -1,0 +1,209 @@
+"""CLEVR-Hans evaluation: name concepts by the objects they fire on, and compare explanations with
+the true class rules and the training confounders.
+
+CLEVR-Hans ships a scene file per split (``<split>/CLEVR_HANS_scenes_<split>.json``) that lists
+every object of every image with its bounding box, depth and attributes (size, color, material,
+shape). Mapping the objects onto the region grid tells, for each concept, which objects it fires
+on. This is evaluated on the test split, where the confounders are absent, so a concept for
+"large gray cube" can be told apart from one for "large cube".
+"""
+
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ATTRIBUTES = ("size", "color", "material", "shape")
+
+# CLEVR-Hans3's class rules (two objects each, as in the generator's Clevr_Hans_GTClasses_3.json)
+HANS3_RULES = {
+    0: [dict(size="large", shape="cube"), dict(size="large", shape="cylinder")],
+    1: [dict(size="small", material="metal", shape="cube"), dict(size="small", shape="sphere")],
+    2: [dict(size="large", color="blue", shape="sphere"), dict(size="small", color="yellow", shape="sphere")],
+}
+# ... and the training confounders (Clevr_Hans_ConfClasses_3.json): object, attribute, value
+HANS3_CONFOUNDERS = {
+    0: (dict(size="large", shape="cube"), "color", "gray"),
+    1: (dict(size="small", shape="sphere"), "material", "metal"),
+}
+
+
+def load_scene_objects(dataset):
+    """Objects of every image of a CLEVR-Hans split, from its scene file.
+
+    Args:
+        dataset (ImageList): A CLEVR-Hans split (see `data.clevr_hans_dataset`).
+
+    Returns:
+        list[list[dict]] | None: Per image (in dataset order) its objects, each with ``bbox``
+        ``[x, y, w, h]``, ``pixel_coords`` (``[x, y, depth]``) and the `ATTRIBUTES`; None if the split
+        has no scene file.
+    """
+    split_dir = Path(dataset.paths[0]).parents[1]
+    files = sorted(split_dir.glob("CLEVR_HANS_scenes_*.json"))
+    if not files:
+        return None
+    scenes = {s["image_filename"]: s["objects"] for s in json.loads(files[0].read_text())["scenes"]}
+    return [scenes.get(Path(p).name, []) for p in dataset.paths]
+
+
+def region_objects(objects, grid, image_size=(480, 320)):
+    """Which object each region shows: ``[N, R]`` object index, or -1 for background.
+
+    A region shows an object if its center lies in the object's bounding box; where boxes overlap,
+    the object closer to the camera wins. Images are squashed to a square without cropping, so
+    region centers map linearly to the original image.
+
+    Args:
+        objects (list[list[dict]]): From `load_scene_objects`.
+        grid (tuple[int, int]): Region grid ``(rows, cols)``.
+        image_size (tuple[int, int]): Original ``(width, height)`` (CLEVR-Hans: 480 x 320).
+
+    Returns:
+        torch.Tensor: ``[N, R]`` long.
+    """
+    rows, cols = grid
+    width, height = image_size
+    cx = (torch.arange(rows * cols) % cols + 0.5) * width / cols
+    cy = (torch.arange(rows * cols) // cols + 0.5) * height / rows
+    result = torch.full((len(objects), rows * cols), -1, dtype=torch.long)
+    for i, objs in enumerate(objects):
+        for j in sorted(range(len(objs)), key=lambda j: -objs[j]["pixel_coords"][2]):  # far to near
+            x, y, w, h = objs[j]["bbox"]
+            result[i, (cx >= x) & (cx <= x + w) & (cy >= y) & (cy <= y + h)] = j
+    return result
+
+
+def concept_objects(out, objects, grid):
+    """For every concept, the attributes of the objects it fires on.
+
+    Args:
+        out (dict): Patch-site `evaluate.encode_dataset` output on the split of ``objects``.
+        objects (list[list[dict]]): From `load_scene_objects`.
+        grid (tuple[int, int]): Region grid.
+
+    Returns:
+        dict: ``on_object`` ``[n_concepts]`` (share of a concept's activations on an object, not
+        background), ``values`` (per attribute the list of values) and ``shares`` (per attribute a
+        ``[n_concepts, n_values]`` tensor: share of the concept's object activations per value).
+    """
+    region_obj = region_objects(objects, grid)
+    n, r, k = out["patch_idx"].shape
+    m = out["concepts"].shape[1]
+    values = {a: sorted({o[a] for objs in objects for o in objs}) for a in ATTRIBUTES}
+    max_objs = max((len(objs) for objs in objects), default=0) or 1
+    codes = np.full((n, max_objs, len(ATTRIBUTES)), -1)  # attribute value codes per (image, object)
+    for i, objs in enumerate(objects):
+        for j, o in enumerate(objs):
+            codes[i, j] = [values[a].index(o[a]) for a in ATTRIBUTES]
+    on = (out["patch_val"] > 0).numpy()
+    image = np.broadcast_to(np.arange(n)[:, None, None], (n, r, k))[on]
+    obj = np.broadcast_to(region_obj.numpy()[:, :, None], (n, r, k))[on]
+    concept = out["patch_idx"].numpy()[on]
+    total = np.bincount(concept, minlength=m)
+    hit = obj >= 0
+    shares = {}
+    for a_i, a in enumerate(ATTRIBUTES):
+        counts = np.zeros((m, len(values[a])))
+        np.add.at(counts, (concept[hit], codes[image[hit], obj[hit], a_i]), 1)
+        shares[a] = torch.from_numpy(counts / np.maximum(counts.sum(1, keepdims=True), 1)).float()
+    on_object = torch.from_numpy(np.bincount(concept[hit], minlength=m) / np.maximum(total, 1)).float()
+    return dict(on_object=on_object, values=values, shares=shares)
+
+
+def describe_concepts(stats):
+    """One description per concept: its most common value per attribute with its share, e.g.
+    ``"large 0.95, gray 0.81, metal 0.55, cube 0.97; 92% on objects"``."""
+    descriptions = []
+    for c in range(len(stats["on_object"])):
+        parts = []
+        for a in ATTRIBUTES:
+            share, v = stats["shares"][a][c].max(0)
+            parts.append(f"{stats['values'][a][int(v)]} {share:.2f}")
+        descriptions.append(f"{', '.join(parts)}; {stats['on_object'][c]:.0%} on objects")
+    return descriptions
+
+
+def _matches(stats, c, spec, threshold):
+    """Whether concept c fires mostly on objects with the attribute values in ``spec``."""
+    if stats["on_object"][c] < 0.5:
+        return False
+    return all(v in stats["values"][a] and stats["shares"][a][c, stats["values"][a].index(v)] >= threshold
+               for a, v in spec.items())
+
+
+def compare_with_rules(class_concepts, stats, objects, threshold=0.5):
+    """Compare each class's explanation with CLEVR-Hans3's class rules and confounders.
+
+    Args:
+        class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
+        stats (dict): From `concept_objects` (on the test split).
+        objects (list[list[dict]]): The test split's objects (`load_scene_objects`).
+        threshold (float): Share of a concept's object activations an attribute value needs to count.
+
+    Returns:
+        dict[str, float]: ``rule_objects_found``: share of the true rules' objects (over all
+        classes) for which the class's explanation has a matching concept, i.e. one firing mostly
+        on objects with that object's attributes; per confounded class k
+        ``confounder_share_class_k``: for the explanation's concepts that fire mostly on the
+        confounded object type (e.g. large cubes), the mean share of the confounder value among
+        their activations (e.g. gray), against ``confounder_chance_class_k``, the share of that
+        value among all such objects in the test split (where the confounder is absent, so a
+        concept that ignores the attribute gets about this share).
+    """
+    found = total = 0
+    result = {}
+    for k, specs in HANS3_RULES.items():
+        concepts = class_concepts.get(k, [])
+        for spec in specs:
+            total += 1
+            found += any(_matches(stats, c, spec, threshold) for c in concepts)
+    result["rule_objects_found"] = found / max(total, 1)
+    for k, (spec, attribute, value) in HANS3_CONFOUNDERS.items():
+        on_type = [c for c in class_concepts.get(k, []) if _matches(stats, c, spec, threshold)]
+        if value not in stats["values"][attribute]:
+            continue
+        v = stats["values"][attribute].index(value)
+        share = stats["shares"][attribute][:, v]
+        typed = [o for objs in objects for o in objs if all(o[a] == x for a, x in spec.items())]
+        result[f"confounder_share_class_{k}"] = float(share[on_type].mean()) if on_type else float("nan")
+        result[f"confounder_chance_class_{k}"] = (sum(o[attribute] == value for o in typed) / len(typed)
+                                                  if typed else float("nan"))
+    return result
+
+
+def evaluate_explanations(test_ds, out_test, class_concepts):
+    """Concept descriptions and the comparison with the class rules, if the scene file is there.
+
+    Args:
+        test_ds (ImageList): CLEVR-Hans test split.
+        out_test (dict): Patch-site `evaluate.encode_dataset` output on it.
+        class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
+
+    Returns:
+        tuple[list[str] | None, dict[str, float]]: Concept descriptions and metrics (prefixed
+        ``clevr_``); ``(None, {})`` without a scene file or for a non-patch output.
+    """
+    objects = load_scene_objects(test_ds)
+    if objects is None or "patch_idx" not in out_test:
+        return None, {}
+    stats = concept_objects(out_test, objects, out_test["grid"])
+    metrics = compare_with_rules(class_concepts, stats, objects) if len(test_ds.classes) == len(HANS3_RULES) else {}
+    return describe_concepts(stats), {f"clevr_{k}": v for k, v in metrics.items()}
+
+
+def class_concepts_from_mask(mask, n_classes):
+    """``{class: [concepts]}`` from a ``[rules, n_concepts]`` mask with rules ordered by class."""
+    per_class = mask.view(n_classes, -1, mask.shape[-1]).any(1)
+    return {k: per_class[k].nonzero().flatten().tolist() for k in range(n_classes)}
+
+
+def class_concepts_from_programs(programs):
+    """``{class: [concepts]}`` from ILP programs (concept predicates are named ``c<index>``)."""
+    result = defaultdict(set)
+    for k, program in programs.items():
+        for clause in program:
+            result[k].update(int(p[1:]) for p, _ in clause if p.startswith("c") and p[1:].isdigit())
+    return {k: sorted(v) for k, v in result.items()}

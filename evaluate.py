@@ -328,6 +328,13 @@ def shared_signatures(features, preds, n_classes, stable=0.8, common=0.5):
     return contained.any(1)[is_stable.any(1)].float().mean().nan_to_num().item()
 
 
+def class_accuracy(out, class_names):
+    """The classifier's accuracy per true class, ``{class name: accuracy}`` (on the output's images)."""
+    preds, labels = out["logits"].argmax(-1), out["labels"]
+    return {name: (preds[labels == k] == k).float().mean().item()
+            for k, name in enumerate(class_names) if (labels == k).any()}
+
+
 def explain_prediction(rules, features):
     """Explain the rules' prediction for one image.
 
