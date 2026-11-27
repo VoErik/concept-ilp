@@ -176,6 +176,9 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
         concepts (list[int]): Selected concepts; each becomes a unary predicate ``c<index>/1``.
         cols (int): Columns of the region grid.
         relations (Sequence[str]): Region relations (`BINARY`) and positions (`UNARY`) to provide.
+
+    Returns:
+        int: Number of background facts (Popper's runtime grows about linearly with it).
     """
     path.mkdir(parents=True, exist_ok=True)
     facts = defaultdict(list)
@@ -207,6 +210,7 @@ def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
         elif facts[name]:
             bias += [f"body_pred({name},2).", f"type({name},(reg,reg)).", f"direction({name},(in,in))."]
     (path / "bias.pl").write_text("\n".join(bias) + "\n")
+    return len(lines)
 
 
 def _popper_worker(path, timeout, max_vars, max_body, max_rules):

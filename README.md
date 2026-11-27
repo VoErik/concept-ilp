@@ -1,8 +1,8 @@
 # concept-ilp
 
-Explain a trained image classifier with first-order rules over its own concepts. The classifier is
-the fixed object being explained: nothing changes its architecture, and every explanation is checked
-against it (fidelity and causal tests). Three stages:
+Explain a trained image classifier with first-order rules over its own concepts, and correct it
+with feedback on the explanation. The classifier is the object being explained: nothing changes its
+architecture, and every explanation is checked against it (fidelity and causal tests). Stages:
 
 1. **Classifier**: the model to explain, any timm classifier (default: frozen DINOv2 ViT-S/14 at
    224 px with a linear head).
@@ -13,19 +13,24 @@ against it (fidelity and causal tests). Three stages:
 3. **ILP**: per class, a Prolog program learned with [Popper](https://github.com/logic-and-learning-lab/Popper)
    over the concepts in the regions the classifier attends to, reproducing the classifier's
    predictions, e.g. `class_0(I) :- region(I, A), c751(A), region(I, B), c138(B), c430(B).`
+4. **Correction** (optional): fine-tune the classifier so that it no longer relies on concepts
+   flagged in its explanation, e.g. a confounder; then explain it again.
 
 ```bash
 uv sync --extra ilp      # Popper; needs SWI-Prolog >= 9.1.12 on the PATH (see below)
 uv run main.py classifier --dataset clevr_hans --data-root /path/to/CLEVR-Hans3 --out runs/hans3
 uv run main.py concepts runs/hans3 --out runs/hans3/k8
 uv run main.py ilp runs/hans3/k8
+uv run main.py correct runs/hans3/k8 --oracle --out runs/hans3_fixed   # or --flag 430 138
+uv run main.py ilp runs/hans3_fixed/k8
 ```
 
 Each stage writes to its own folder: `classifier.pt`; `sae.pt` and `outputs.pt` (compact concept
 outputs for the training and test images); `ilp_<group>/` with `programs.pl`, `programs.json`,
-`metrics.json` and the Popper task folders. `explain.ipynb` walks through a run picture by picture:
-the classifier's mistakes, where it looks, what the program concepts fire on, the regions each
-clause binds, confounders (CLEVR-Hans) and causal tests. `uv run checks.py` checks the invariants the
+`metrics.json` and the Popper task folders; the corrected `classifier.pt`, its concept run and
+`correction.json`. `explain.ipynb` walks through a run picture by picture: the classifier's mistakes,
+where it looks, what the program concepts fire on, the regions each clause binds, confounders
+(CLEVR-Hans), causal tests, and the classifier before and after a correction. `uv run checks.py` checks the invariants the
 explanations rest on (below). Code is documented with Google-style docstrings; `main.py -h` and
 `main.py <stage> -h` list all options.
 
@@ -72,8 +77,10 @@ class the most probability on its training images. Choosing jointly also finds c
 matter together (redundant evidence). `--selection frequency` takes the most class-specific ones
 instead, as an ablation.
 
-**Facts.** Each image becomes facts over its *attended* regions (the fewest regions holding half of
-the ViT's CLS-token attention in the last block; for CNNs all regions) that hold a selected concept,
+**Facts.** Regions are blocks of `--pool` x `--pool` cells of the concept site's grid (default 2:
+a 16 x 16 ViT grid becomes 8 x 8). Each image becomes facts over its *attended* regions (the fewest
+regions holding half of the ViT's CLS-token attention in the last block; for CNNs all regions) that
+hold a selected concept,
 plus relations between regions (`--relations`, default `adjacent above`; also `left`, and the
 positions `left_half` / `right_half`; `above` also means "behind" in CLEVR scenes):
 
@@ -84,8 +91,16 @@ region(i12, i12_r40).  c507(i12_r40).  adjacent(i12_r40, i12_r41).  above(i12_r4
 **Examples.** Positives are the training images the classifier assigns to the class, negatives
 those it assigns to the group's other classes, plus `--views` (default 4) augmented views of each,
 labeled by the classifier's prediction on that view (cached in `outputs_views<N>.pt`; skipped for
-datasets without augmentation, such as CLEVR-Hans). Popper runs in noisy mode with at most
-`--max-rules` clauses per program.
+datasets without augmentation, such as CLEVR-Hans). Each class's Popper task gets at most
+`--max-examples` (default 1000) of them, a random sample with at most half positives. Popper runs
+in noisy mode with at most `--max-rules` clauses per program, `--jobs` (default 4) classes in
+parallel, for at most `--timeout` seconds (default 600).
+
+**Runtime.** Popper's runtime grows about linearly with the number of background facts (1.5 to
+2.5 s per 10,000 facts on synthetic CLEVR-like tasks), and relations between regions grow with the
+square of the regions per image. The stage prints each task's facts. With all 9,000 CLEVR-Hans3
+training images and dozens of attended 16 x 16 cells per image, a task has millions of facts;
+1000 examples of 2 x 2-cell regions should bring it to a few hundred thousand.
 
 **Evaluation**, on the test images the classifier assigns to the group (a program decides an image
 if one of its clauses holds; if several programs hold, the most precise on the training images
@@ -124,6 +139,26 @@ decides):
 Clause variables are existential and may bind the same region. Counting objects ("three spheres")
 is out of reach, since regions are patches, not objects.
 
+## Correction
+
+`main.py correct` fine-tunes the classifier so that it no longer relies on flagged concepts:
+explanatory interactive learning, right answers for the right reasons. The feedback is a set of
+concepts: given (`--flag 430 138`, e.g. after reading `programs.pl`), or on CLEVR-Hans chosen by a
+simulated user (`--oracle`) who knows the true rules and flags the concepts of a confounded class's
+explanation that encode the confounder (e.g. gray for class 0): a concept is flagged if it fires
+mostly on objects and the confounder value's share among them is closer to 1 than to chance. The
+oracle uses the *training* split's scene file, so no test image influences the correction.
+
+The loss is the cross-entropy on the true labels plus `--weight` times the KL divergence between the
+classifier's prediction and its prediction with the flagged concepts removed from the concept-site
+activations: zero when the classifier ignores them. Only the weights after the concept site are
+trained (ViT: last block and head; CNN: head), so the architecture stays the same and so do the
+concept-site activations: the SAE's concepts stay valid, and the corrected classifier is explained
+with the same concepts. `correction.json` holds, before and after: test accuracy (overall and per
+class) and the reliance on the flagged concepts on the test images where they are on
+(`flagged_necessity`, `flagged_prob_drop`, against as many random concepts). Explain the corrected
+classifier with `main.py ilp <out>/<concept run name>`; if the explanation reveals more, correct again.
+
 ## Checks
 
 `checks.py` verifies, without data:
@@ -133,7 +168,8 @@ is out of reach, since regions are patches, not objects.
 2. the attention weights that define attended regions equal timm's own;
 3. removing no concepts leaves the logits unchanged, and removing all leaves the SAE's bias plus its
    reconstruction error;
-4. the clause matcher used for evaluation agrees with SWI-Prolog on random facts and clauses with
+4. pooling regions sums concept activations and attention over each block of cells;
+5. the clause matcher used for evaluation agrees with SWI-Prolog on random facts and clauses with
    all relations and positions.
 
 ## Files
@@ -141,6 +177,7 @@ is out of reach, since regions are patches, not objects.
 - `model.py`: classifier with `split` / `finish` at the concept site, TopK SAE, rule layer (baseline)
 - `evaluate.py`: concept outputs, attended regions, the propositional baseline, causal tests
 - `ilp.py`: concept selection, Popper tasks, the clause matcher
+- `correct.py`: correction with feedback on the explanation
 - `main.py`: the stages
 - `data.py`: dataset registry, image folders and CIFAR-100, loaders and transforms
 - `clevr.py`: CLEVR-Hans, concepts described by objects, comparison with the class rules

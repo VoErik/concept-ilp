@@ -5,7 +5,9 @@
 2. `Classifier.region_weights` equals the CLS token's attention as timm computes it.
 3. Removing no concepts leaves the logits unchanged; removing all of them leaves the SAE's bias
    and reconstruction error.
-4. The clause matcher (`ilp.clause_assignment`) agrees with SWI-Prolog on random tasks and
+4. Pooling regions (`evaluate.pool_regions`) sums concept activations and attention over each
+   block of cells, also on grids that do not divide evenly.
+5. The clause matcher (`ilp.clause_assignment`) agrees with SWI-Prolog on random tasks and
    clauses with all relations and positions (skipped if ``swipl`` is not installed).
 
 Usage::
@@ -22,7 +24,7 @@ from pathlib import Path
 import torch
 
 import ilp
-from evaluate import remove_concepts
+from evaluate import patch_map, pool_regions, remove_concepts
 from model import Classifier, TopKSAE
 
 MODELS = [("vit_small_patch14_dinov2.lvd142m", 112), ("vit_small_patch14_reg4_dinov2.lvd142m", 112),
@@ -56,8 +58,29 @@ def check_model(name, size):
     print(f"ok  {name}")
 
 
+def check_pooling(n=3, rows=5, cols=7, k=2, m=10, factor=2):
+    """Check 4: every merged region holds the sum of its cells, on a grid that does not divide evenly."""
+    torch.manual_seed(0)
+    idx = torch.stack([torch.randperm(m)[:k] for _ in range(n * rows * cols)]).view(n, rows * cols, k).int()
+    val = (torch.rand(n, rows * cols, k) * (torch.rand(n, rows * cols, k) > 0.3)).half()
+    out = dict(patch_idx=idx, patch_val=val, attention=torch.rand(n, rows * cols).half(), grid=(rows, cols))
+    pooled = pool_regions(out, factor)
+    r, c = -(-rows // factor), -(-cols // factor)
+
+    def block_sum(x):  # [n, rows * cols] -> [n, r * c]
+        padded = torch.zeros(n, r * factor, c * factor)
+        padded[:, :rows, :cols] = x.float().view(n, rows, cols)
+        return padded.view(n, r, factor, c, factor).sum((2, 4)).flatten(1)
+
+    assert pooled["grid"] == (r, c)
+    assert torch.allclose(pooled["attention"].float(), block_sum(out["attention"]), atol=1e-2), "pooled attention"
+    for concept in range(m):
+        assert torch.allclose(patch_map(pooled, concept), block_sum(patch_map(out, concept)), atol=1e-3), "pooled concepts"
+    print("ok  region pooling")
+
+
 def check_matcher(n_images=60, n_clauses=40, rows=4, cols=5, seed=0):
-    """Check 4: random facts as in `ilp.write_task`, random clauses, our matcher vs. Prolog."""
+    """Check 5: random facts as in `ilp.write_task`, random clauses, our matcher vs. Prolog."""
     swipl = shutil.which("swipl")
     if swipl is None:
         print("skipped clause matcher check: swipl not found")
@@ -98,4 +121,5 @@ def check_matcher(n_images=60, n_clauses=40, rows=4, cols=5, seed=0):
 if __name__ == "__main__":
     for name, size in MODELS:
         check_model(name, size)
+    check_pooling()
     check_matcher()

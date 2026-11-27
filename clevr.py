@@ -245,6 +245,41 @@ def compare_with_rules(class_concepts, stats, objects, rules, confounders, thres
     return result
 
 
+def confounder_concepts(class_concepts, stats, objects, confounders, min_on_object=0.5):
+    """Simulated user feedback: the explanation's concepts that encode a training confounder.
+
+    A user who knows the true class rules looks at a confounded class's explanation and flags the
+    concepts that stand for the confounder value: concept c of class k's explanation is flagged
+    if it fires mostly on objects (at least ``min_on_object`` of its activations) and the
+    confounder value's share among its object activations is closer to 1 than to chance (the
+    value's share among the confounded object type: at least ``(1 + chance) / 2``). Run it on the
+    training split, so no test image influences the correction.
+
+    Args:
+        class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
+        stats (dict): From `concept_objects`, on the same split as ``objects``.
+        objects (list[list[dict]]): The split's objects (`load_scene_objects`).
+        confounders (list[tuple]): ``(class, object, attribute, value)``, e.g. ``CONFOUNDERS[3]``.
+        min_on_object (float): Minimum share of a concept's activations on objects.
+
+    Returns:
+        dict[int, str]: Flagged concepts, each with the reason, e.g. ``"class 0: gray 0.93
+        (chance 0.41)"``.
+    """
+    flagged = {}
+    for k, spec, attribute, value in confounders:
+        if value not in stats["values"][attribute]:
+            continue
+        typed = [o for objs in objects for o in objs if all(o[a] == x for a, x in spec.items())]
+        chance = sum(o[attribute] == value for o in typed) / max(len(typed), 1)
+        v = stats["values"][attribute].index(value)
+        for c in class_concepts.get(k, []):
+            share = float(stats["shares"][attribute][c, v])
+            if stats["on_object"][c] >= min_on_object and share >= (1 + chance) / 2:
+                flagged[c] = f"class {k}: {value} {share:.2f} (chance {chance:.2f})"
+    return flagged
+
+
 def evaluate_explanations(test_ds, out_test, class_concepts):
     """Concept descriptions and the comparison with the class rules, if the scene file is there.
 

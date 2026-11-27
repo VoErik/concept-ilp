@@ -1,4 +1,4 @@
-"""Explain a trained classifier with first-order rules over its own concepts, in three stages.
+"""Explain a trained classifier with first-order rules over its own concepts, and correct it.
 
 1. ``classifier``: train the model to explain (a timm backbone with a linear head). Any trained
    timm classifier can take its place; nothing later changes its architecture.
@@ -8,19 +8,27 @@
    per class with Popper over the regions the classifier attends to, and evaluate it: fidelity to
    the classifier, causal tests, the dataset's annotations (CUB parts, CLEVR-Hans rules), and a
    propositional baseline on the same concepts and examples (see `ilp`).
+4. ``correct`` (optional): fine-tune the classifier so that it no longer relies on concepts flagged
+   in its explanation (by a user, or on CLEVR-Hans by a simulated user who knows the true rules),
+   without changing its architecture or its concepts (see `correct`). Writes a new classifier
+   and concept run, which the ``ilp`` stage explains again.
 
 Usage::
 
     uv run main.py classifier --dataset clevr_hans --data-root /path/to/CLEVR-Hans3 --out runs/hans3
     uv run main.py concepts runs/hans3 --out runs/hans3/k8
     uv run main.py ilp runs/hans3/k8
+    uv run main.py correct runs/hans3/k8 --oracle --out runs/hans3_fixed     # or --flag 430 138
+    uv run main.py ilp runs/hans3_fixed/k8
 
 Each stage reads the previous stage's folder and writes its own: ``classifier.pt``; ``sae.pt``
-and ``outputs.pt``; ``ilp_<group>/``.
+and ``outputs.pt``; ``ilp_<group>/``; a corrected ``classifier.pt`` with its concept run.
 """
 
 import argparse
 import json
+import random
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -29,11 +37,12 @@ from timm.data import resolve_data_config
 from torch.utils.data import DataLoader
 
 import clevr  # registers clevr_hans
+import correct
 import cub  # registers cub200
 import ilp
 from data import DATASETS, build_dataset, make_loaders, make_transforms
 from evaluate import (attended_concepts, class_accuracy, describe_concepts, encode_dataset, fit_rules,
-                      intervention_test, rule_metrics)
+                      intervention_test, pool_regions, rule_metrics)
 from model import Classifier, TopKSAE
 
 # dataset modules with their own evaluation of explanations (``evaluate_explanations``)
@@ -235,10 +244,17 @@ def learn_ilp(args):
     class by their causal effect on the classifier (default) or by frequency. The propositional
     baseline (the rule layer on the same concepts, "on in an attended region", with as many rules
     per class as the programs may have clauses) is fit to the same examples.
+
+    Regions are blocks of ``--pool`` x ``--pool`` cells of the concept site's grid, and each
+    class's Popper task gets at most ``--max-examples`` examples (a random sample, at most half of
+    them positives): Popper's runtime grows about linearly with the number of facts, and the
+    relations between regions grow with the square of the regions per image.
     """
     cargs, classifier, sae, data, outputs = load_concepts(args.concepts)
     dev = next(classifier.parameters()).device
     out_train, out_test = outputs["train"], outputs["test"]
+    # regions for the programs (and the baseline): pooled cells; dataset evaluations use the full grid
+    ilp_train, ilp_test = pool_regions(out_train, args.pool), pool_regions(out_test, args.pool)
     test_ds = data["test_loader"].dataset
     classes = test_ds.classes
     members = (list(range(len(classes))) if args.group.lower() == "all" else
@@ -250,7 +266,7 @@ def learn_ilp(args):
     tr, te = in_group(train_preds), in_group(test_preds)
 
     # Concepts: those the classifier relies on per class (causal), or the most class-specific ones
-    attended = attended_concepts(out_train)[tr]
+    attended = attended_concepts(ilp_train)[tr]
     if args.selection == "causal":
         candidates = (attended.mean(0) >= args.min_share).nonzero().flatten().tolist()
         concepts, scores = ilp.causal_concepts(classifier, sae, data["train_eval"], tr, train_preds, members,
@@ -267,29 +283,37 @@ def learn_ilp(args):
         print("the dataset has no training augmentation, so augmented views would repeat the images: --views 0")
         views = 0
     out_aug = training_views(args.concepts, views, classifier, sae, data, dev)
+    out_aug = pool_regions(out_aug, args.pool) if out_aug is not None else None
     n_train = len(train_preds)
     aug = []
     if out_aug is not None:
         aug_preds = out_aug["logits"].argmax(-1)
         aug = [v * n_train + i for v in range(views) for i in tr if int(aug_preds[v * n_train + i]) in members]
     names = {f"i{i}": (i, int(train_preds[i])) for i in tr} | {f"a{j}": (j, int(aug_preds[j])) for j in aug}
-    regions = {f"i{i}": r for i, r in ilp.image_regions(out_train, concepts, tr).items()}
+    regions = {f"i{i}": r for i, r in ilp.image_regions(ilp_train, concepts, tr).items()}
     if aug:
         regions |= {f"a{j}": r for j, r in ilp.image_regions(out_aug, concepts, aug).items()}
-    regions_test = ilp.image_regions(out_test, concepts, te)
-    cols = out_train["grid"][1]
+    regions_test = ilp.image_regions(ilp_test, concepts, te)
+    cols = ilp_train["grid"][1]
     print(f"group {args.group}: {len(members)} classes, {len(tr)} training images (+{len(aug)} augmented views) / "
           f"{len(te)} test images assigned to it, {len(concepts)} concepts ({args.selection})")
     out_dir = Path(args.concepts) / f"ilp_{args.group.lower()}"
     slug = lambda name: "".join(ch if ch.isalnum() else "_" for ch in name.lower())
 
-    programs, precision, lines = {}, {}, []
+    tasks, rng = {}, random.Random(0)
     for k in members:
         pos = [n for n, (_, pred) in names.items() if pred == k]
         neg = [n for n, (_, pred) in names.items() if pred != k]
-        task = out_dir / "tasks" / slug(classes[k])
-        ilp.write_task(task, regions, pos, neg, concepts, cols, args.relations)
-        programs[k] = ilp.run_popper(task, args.timeout, args.max_vars, args.max_body, args.max_rules)
+        pos = rng.sample(pos, min(len(pos), args.max_examples // 2))
+        neg = rng.sample(neg, min(len(neg), args.max_examples - len(pos)))
+        tasks[k] = out_dir / "tasks" / slug(classes[k])
+        facts = ilp.write_task(tasks[k], regions, pos, neg, concepts, cols, args.relations)
+        print(f"{classes[k]}: Popper task with {len(pos)} positives, {len(neg)} negatives, {facts} facts")
+    run = lambda k: ilp.run_popper(tasks[k], args.timeout, args.max_vars, args.max_body, args.max_rules)
+    with ThreadPoolExecutor(args.jobs) as pool:  # each task runs in its own process
+        programs = dict(zip(members, pool.map(run, members)))
+    precision, lines = {}, []
+    for k in members:
         fires = [i for i in tr if ilp.program_fires(programs[k], regions[f"i{i}"], cols) is not None]
         precision[k] = sum(int(train_preds[i] == k) for i in fires) / max(len(fires), 1)
         recall = sum(int(train_preds[i] == k) for i in fires) / max(sum(int(train_preds[i] == k) for i in tr), 1)
@@ -317,7 +341,7 @@ def learn_ilp(args):
     labels = out_test["labels"]
     true_group = torch.isin(labels, torch.tensor(members))
     metrics = dict(group=args.group, classes=len(members), concepts=len(concepts), selection=args.selection,
-                   training_examples=len(names), test_images=n,
+                   training_examples=len(names), test_images=n, grid=list(ilp_test["grid"]),
                    # how well the classifier itself does on the group (context for explaining it)
                    group_classifier_accuracy=(test_preds[true_group] == labels[true_group]).float().mean().item(),
                    group_assigned_correctly=(labels[te] == test_preds[te]).float().mean().item(),
@@ -330,7 +354,7 @@ def learn_ilp(args):
     # Baseline: the propositional rule layer on the same concepts and examples
     local = {k: j for j, k in enumerate(members)}
     to_local = lambda preds, idx: torch.tensor([local[int(preds[i])] for i in idx])
-    f_train, f_test = ilp.group_features(out_train, concepts), ilp.group_features(out_test, concepts)
+    f_train, f_test = ilp.group_features(ilp_train, concepts), ilp.group_features(ilp_test, concepts)
     fit_x, fit_y = f_train[tr], to_local(train_preds, tr)
     if aug:
         fit_x = torch.cat([fit_x, ilp.group_features(out_aug, concepts)[aug]])
@@ -369,7 +393,7 @@ def learn_ilp(args):
         print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")
     (out_dir / "programs.pl").write_text("\n".join(lines) + "\n")
     (out_dir / "programs.json").write_text(json.dumps(
-        {"members": members, "concepts": concepts, "precision": precision, "programs": programs,
+        {"members": members, "concepts": concepts, "pool": args.pool, "precision": precision, "programs": programs,
          "descriptions": {c: descriptions[c] for c in used}}))
     selection = {classes[k]: ranked for k, ranked in scores.items()}
     (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts, "causal_scores": selection},
@@ -377,12 +401,67 @@ def learn_ilp(args):
     print(f"wrote {len(lines)} lines to {out_dir / 'programs.pl'}")
 
 
+def correct_classifier(args):
+    """Stage 4: correct the classifier with feedback on its explanation (see `correct`).
+
+    The flagged concepts are given (``--flag``) or, on CLEVR-Hans, chosen by a simulated user
+    (``--oracle``, `clevr.confounder_concepts`) from the ``ilp`` stage's programs and the training
+    split's scene file. Writes ``<out>/classifier.pt``, ``<out>/<concept run name>/`` (the same SAE,
+    concept outputs of the corrected classifier) and ``<out>/correction.json`` (before and after).
+    """
+    cargs, classifier, sae, data, outputs = load_concepts(args.concepts)
+    dev = next(classifier.parameters()).device
+    n_concepts = outputs["train"]["concepts"].shape[1]
+    classes = data["test_loader"].dataset.classes
+    if args.oracle:
+        if data["dataset"] != "clevr_hans" or len(classes) not in clevr.CONFOUNDERS:
+            raise SystemExit("--oracle needs CLEVR-Hans3 or -Hans7 (all classes)")
+        saved, _ = load_ilp(args.concepts, args.group)  # the explanation the simulated user looks at
+        objects = clevr.load_scene_objects(data["train_eval"])
+        if objects is None:
+            raise SystemExit("--oracle needs the training split's scene file")
+        stats = clevr.concept_objects(outputs["train"], objects, outputs["train"]["grid"])
+        reasons = clevr.confounder_concepts(ilp.program_concepts(saved["programs"]), stats, objects,
+                                            clevr.CONFOUNDERS[len(classes)])
+    else:
+        reasons = {c: "given" for c in args.flag}
+    if not reasons:
+        raise SystemExit("no concepts flagged: nothing to correct")
+    print("flagged concepts:\n" + "\n".join(f"  c{c}: {why}" for c, why in sorted(reasons.items())))
+    flagged = torch.zeros(n_concepts, dtype=torch.bool)
+    flagged[list(reasons)] = True
+
+    before = correct.reliance(classifier, sae, data["test_loader"], outputs["test"], flagged, classes, dev)
+    correct.correct(classifier, sae, data["train_loader"], flagged, args.epochs, args.lr, args.weight, dev)
+    train_loader = DataLoader(data["train_eval"], batch_size=data["train_loader"].batch_size,
+                              num_workers=data["train_loader"].num_workers)
+    new_outputs = {"train": encode_dataset(classifier, sae, train_loader, dev),
+                   "test": encode_dataset(classifier, sae, data["test_loader"], dev)}
+    after = correct.reliance(classifier, sae, data["test_loader"], new_outputs["test"], flagged, classes, dev)
+
+    out_dir = Path(args.out)
+    concept_dir = out_dir / Path(args.concepts).name
+    concept_dir.mkdir(parents=True, exist_ok=True)
+    margs = torch.load(Path(cargs.model) / "classifier.pt", map_location="cpu")["args"]
+    torch.save({"args": margs | {"corrected_from": str(args.concepts), "flagged": sorted(reasons)},
+                "state": classifier.state_dict()}, out_dir / "classifier.pt")
+    torch.save({"args": vars(cargs) | {"model": str(out_dir)}, "state": sae.state_dict()}, concept_dir / "sae.pt")
+    torch.save(new_outputs, concept_dir / "outputs.pt")
+    report = dict(flagged={f"c{c}": why for c, why in sorted(reasons.items())}, before=before, after=after,
+                  settings=dict(epochs=args.epochs, lr=args.lr, weight=args.weight))
+    (out_dir / "correction.json").write_text(json.dumps(report, indent=2))
+    for key in before:
+        print(f"{key:28} {before[key]} -> {after[key]}" if isinstance(before[key], dict) else
+              f"{key:28} {before[key]:.4f} -> {after[key]:.4f}")
+    print(f"wrote {out_dir / 'classifier.pt'} and {concept_dir}; explain it with: main.py ilp {concept_dir}")
+
+
 # --------------------------------------------------------------------------------------------
 # Command line
 # --------------------------------------------------------------------------------------------
 
 def parse_args(argv=None):
-    """Parse the command line; see the module docstring for the three stages."""
+    """Parse the command line; see the module docstring for the stages."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="stage", required=True)
 
@@ -423,19 +502,37 @@ def parse_args(argv=None):
                    help="augmented views per training image as extra examples (0 = none; ignored without augmentation)")
     i.add_argument("--relations", nargs="*", default=list(ilp.RELATIONS), choices=ilp.BINARY + ilp.UNARY,
                    help="region relations and positions (none: no relations); CLEVR-Hans7: add left left_half right_half")
-    i.add_argument("--timeout", type=int, default=120, help="Popper search time per class (seconds)")
+    i.add_argument("--pool", type=int, default=2,
+                   help="regions are blocks of pool x pool cells of the concept site's grid (1: single cells)")
+    i.add_argument("--max-examples", type=int, default=1000,
+                   help="examples per class's Popper task (a random sample, at most half positives)")
+    i.add_argument("--jobs", type=int, default=4, help="classes searched in parallel (one process each)")
+    i.add_argument("--timeout", type=int, default=600, help="Popper search time per class (seconds)")
     i.add_argument("--max-vars", type=int, default=5)
     i.add_argument("--max-body", type=int, default=6)
     i.add_argument("--max-rules", type=int, default=2, help="clauses per program (and rules per class of the baseline)")
     i.add_argument("--sparsity", type=float, default=0.1, help="propositional baseline's rule-length penalty")
     i.add_argument("--steps", type=int, default=6000, help="propositional baseline's training steps")
+
+    r = sub.add_parser("correct", help="fine-tune the classifier so it no longer relies on flagged concepts")
+    r.add_argument("concepts", help="folder of a concept run (with an ilp run for --oracle)")
+    feedback = r.add_mutually_exclusive_group(required=True)
+    feedback.add_argument("--flag", nargs="+", type=int, help="indices of the concepts the classifier should not use")
+    feedback.add_argument("--oracle", action="store_true",
+                          help="CLEVR-Hans: flag the explanation's concepts that encode a training confounder")
+    r.add_argument("--group", default="all", help="--oracle: the ilp run's group")
+    r.add_argument("--epochs", type=int, default=5)
+    r.add_argument("--lr", type=float, default=1e-4)
+    r.add_argument("--weight", type=float, default=1.0, help="weight of the invariance term")
+    r.add_argument("--out", required=True)
     return p.parse_args(argv)
 
 
 def main(argv=None):
     """Run the stage given on the command line."""
     args = parse_args(argv)
-    stages = {"classifier": train_classifier, "concepts": train_concepts, "ilp": learn_ilp}
+    stages = {"classifier": train_classifier, "concepts": train_concepts, "ilp": learn_ilp,
+              "correct": correct_classifier}
     stages[args.stage](args)
 
 
