@@ -57,13 +57,18 @@ def correction_losses(classifier, sae, x, y, flagged):
     Returns:
         tuple[torch.Tensor, torch.Tensor]: ``(cross_entropy, invariance)``.
     """
-    with torch.no_grad():  # upstream of the concept site is fixed
+    with torch.no_grad():
         acts, ctx = classifier.split(x)
-        delta = (sae.encode(acts) * flagged.float()) @ sae.dec.weight.T
+        z = sae.encode(acts)
+        f = flagged.float()
+        delta = (z * f) @ sae.dec.weight.T
+        acts_recon_clean = sae.dec(z * (1.0 - f))  # no reconstruction residual e
     log_p = classifier.finish(acts, ctx).log_softmax(-1)
     log_p_removed = classifier.finish(acts - delta, ctx).log_softmax(-1)
-    invariance = F.kl_div(log_p_removed, log_p, log_target=True, reduction="batchmean")  # KL(p || p_removed)
-    return F.nll_loss(log_p, y), invariance
+    log_p_recon = classifier.finish(acts_recon_clean, ctx).log_softmax(-1)
+    ce = (F.nll_loss(log_p, y) + F.nll_loss(log_p_removed, y) + F.nll_loss(log_p_recon, y)) / 3.0
+    invariance = F.kl_div(log_p, log_p_removed.detach(), log_target=True, reduction="batchmean")
+    return ce, invariance
 
 
 def correct(classifier, sae, loader, flagged, epochs=5, lr=1e-4, weight=1.0, device=None):

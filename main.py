@@ -121,6 +121,7 @@ def load_ilp(concept_dir, group="all"):
     saved["programs"] = {int(k): [[(p, tuple(a)) for p, a in clause] for clause in program]
                          for k, program in saved["programs"].items()}
     saved["precision"] = {int(k): v for k, v in saved["precision"].items()}
+    saved["recall"] = {int(k): v for k, v in saved["recall"].items()}
     saved["descriptions"] = {int(k): v for k, v in saved["descriptions"].items()}
     return saved, json.loads((folder / "metrics.json").read_text())
 
@@ -185,16 +186,23 @@ def train_concepts(args):
     margs, classifier, data = load_classifier(args.model, dev)
     acts = cache_activations(classifier, data["train_eval"], margs.batch_size, margs.num_workers, dev)
     print(f"cached {len(acts)} activation vectors of dimension {acts.shape[1]}")
+    try:
+        acts = acts.to(dev)
+    except torch.cuda.OutOfMemoryError:
+        pass  # fall back to CPU storage
+    acts_dev = acts.device
 
     sae = TopKSAE(classifier.num_features, args.n_concepts, args.k).to(dev)
     opt = torch.optim.Adam(sae.parameters(), lr=args.lr)
     for step in range(1, args.steps + 1):
-        x = acts[torch.randint(len(acts), (args.batch_size,))].to(dev).float()
+        x = acts[torch.randint(len(acts), (args.batch_size,), device=acts_dev)].to(dev).float()
         recon, _ = sae(x)
-        loss = (recon - x).pow(2).sum() / (x - x.mean(0)).pow(2).sum()  # fraction of variance unexplained
+        loss = (recon - x).pow(2).sum() / (x - x.mean(0)).pow(2).sum()
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        sae.remove_parallel_grads()
         opt.step()
+        sae.normalize_decoder()
         if step % 1000 == 0 or step == args.steps:
             print(f"step {step}/{args.steps} sae loss {loss.item():.4f}")
 
@@ -230,6 +238,7 @@ def training_views(concept_dir, views, classifier, sae, data, dev):
                         num_workers=data["train_loader"].num_workers)
     outs = [encode_dataset(classifier, sae, loader, dev) for _ in range(views)]
     out = {key: torch.cat([o[key] for o in outs]) for key, value in outs[0].items() if torch.is_tensor(value)}
+    out["grid"] = outs[0]["grid"]
     torch.save(out, path)
     return out
 
@@ -313,12 +322,13 @@ def learn_ilp(args):
     with ThreadPoolExecutor(args.jobs) as pool:  # each task runs in its own process
         programs = dict(zip(members, pool.map(run, members)))
     precision, lines = {}, []
+    precision, recall, lines = {}, {}, []
     for k in members:
         fires = [i for i in tr if ilp.program_fires(programs[k], regions[f"i{i}"], cols) is not None]
         precision[k] = sum(int(train_preds[i] == k) for i in fires) / max(len(fires), 1)
-        recall = sum(int(train_preds[i] == k) for i in fires) / max(sum(int(train_preds[i] == k) for i in tr), 1)
+        recall[k] = sum(int(train_preds[i] == k) for i in fires) / max(sum(int(train_preds[i] == k) for i in tr), 1)
         lines += ilp.format_program(programs[k], slug(classes[k]))
-        print(f"{classes[k]}: {len(programs[k])} clauses, training precision {precision[k]:.2f}, recall {recall:.2f}")
+        print(f"{classes[k]}: {len(programs[k])} clauses, training precision {precision[k]:.2f}, recall {recall[k]:.2f}")
 
     # Evaluate on the test images the classifier assigns to the group
     m = out_test["concepts"].shape[1]
@@ -326,7 +336,7 @@ def learn_ilp(args):
     selected = torch.zeros(len(test_preds), dtype=torch.bool)
     covered = agree = n_firing = 0
     for i in te:
-        decision = ilp.decide(programs, precision, regions_test[i], cols)
+        decision = ilp.decide(programs, precision, regions_test[i], cols, recall)
         if decision is None:
             continue
         pred, clause, n_fire = decision
@@ -393,7 +403,7 @@ def learn_ilp(args):
         print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")
     (out_dir / "programs.pl").write_text("\n".join(lines) + "\n")
     (out_dir / "programs.json").write_text(json.dumps(
-        {"members": members, "concepts": concepts, "pool": args.pool, "precision": precision, "programs": programs,
+        {"members": members, "concepts": concepts, "pool": args.pool, "precision": precision, "recall": recall, "programs": programs,
          "descriptions": {c: descriptions[c] for c in used}}))
     selection = {classes[k]: ranked for k, ranked in scores.items()}
     (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts, "causal_scores": selection},
@@ -533,6 +543,7 @@ def main(argv=None):
     args = parse_args(argv)
     stages = {"classifier": train_classifier, "concepts": train_concepts, "ilp": learn_ilp,
               "correct": correct_classifier}
+
     stages[args.stage](args)
 
 

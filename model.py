@@ -101,15 +101,21 @@ class Classifier(nn.Module):
         Returns:
             torch.Tensor: ``[B, R]`` non-negative weights (ViT: share of the CLS token's attention).
         """
-        if not self.is_vit:
+        if not self.is_vit or self.net.num_prefix_tokens == 0:
             return torch.full(acts.shape[:2], 1 / acts.shape[1], device=acts.device)
         block, prefix = self.net.blocks[-1], ctx[0]
         h = block.norm1(torch.cat([prefix, acts], 1))
         attn = block.attn
-        qkv = attn.qkv(h).reshape(*h.shape[:2], 3, attn.num_heads, -1).permute(2, 0, 3, 1, 4)
-        q, k = attn.q_norm(qkv[0][:, :, :1]), attn.k_norm(qkv[1])  # query: the CLS token only
-        weights = ((q * attn.scale) @ k.transpose(-2, -1)).softmax(-1)  # [B, heads, 1, tokens]
-        return weights.mean(1)[:, 0, prefix.shape[1]:]
+        B, N, C = h.shape
+        qkv = attn.qkv(h).reshape(B, N, 3, attn.num_heads, C // attn.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = attn.q_norm(qkv[0][:, :, :1]), attn.k_norm(qkv[1]), qkv[2]
+        weights = ((q * attn.scale) @ k.transpose(-2, -1)).softmax(-1)  # [B, H, 1, N]
+        # Value-weighted contribution of each patch token to the CLS update: [B, H, R, D_head]
+        p = prefix.shape[1]
+        contrib = weights[:, :, 0, p:].unsqueeze(-1) * v[:, :, p:, :]
+        # Concatenate heads [B, R, C], project through W_O, and take L2 norm per region
+        out = attn.proj(contrib.transpose(1, 2).reshape(B, N - p, C))
+        return out.norm(dim=-1)
 
 
 class TopKSAE(nn.Module):
@@ -150,6 +156,18 @@ class TopKSAE(nn.Module):
         """Return ``(reconstruction, latents)`` for ``x`` of shape ``[..., D]``."""
         z = self.encode(x)
         return self.dec(z), z
+
+    @torch.no_grad()
+    def normalize_decoder(self):
+        self.dec.weight.copy_(F.normalize(self.dec.weight, dim=0))
+
+    @torch.no_grad()
+    def remove_parallel_grads(self):
+        if self.dec.weight.grad is None:
+            return
+        w = self.dec.weight
+        proj = (w * w.grad).sum(dim=0, keepdim=True)
+        w.grad.sub_(proj * w)
 
 
 class RuleLayer(nn.Module):

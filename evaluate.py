@@ -121,7 +121,7 @@ def attended_regions(out, mass=ATTENDED_MASS):
     weights = out["attention"].float()
     sorted_w = weights.sort(-1, descending=True).values
     before = sorted_w.cumsum(-1) - sorted_w  # weight of the regions ranked above
-    last = (before < mass * weights.sum(-1, keepdim=True)).sum(-1, keepdim=True) - 1
+    last = ((before < mass * weights.sum(-1, keepdim=True)).sum(-1, keepdim=True) - 1).clamp(min=0)
     return weights >= sorted_w.gather(-1, last)
 
 
@@ -284,11 +284,11 @@ def intervention_test(classifier, sae, loader, out, image_concepts, selected, de
         part = lambda mask: (z * mask[:, None]) @ sae.dec.weight.T
         keeps = lambda a: classifier.finish(a, ctx).argmax(-1) == target
         prob = lambda a: classifier.finish(a, ctx).softmax(-1).gather(1, target[:, None])[:, 0]
-        p_before = prob(acts)
+        p_before = out["logits"][ids].to(device).softmax(-1).gather(1, target[:, None])[:, 0]
         for suffix, mask in [("", rule), ("_random", rand)]:
-            edited = acts - part(mask.float())
-            hits["necessity" + suffix] += (~keeps(edited)).sum().item()
-            hits["prob_drop" + suffix] += (p_before - prob(edited)).sum().item()
+            logits = classifier.finish(acts - part(mask.float()), ctx)
+            hits["necessity" + suffix] += (logits.argmax(-1) != target).sum().item()
+            hits["prob_drop" + suffix] += (p_before - logits.softmax(-1).gather(1, target[:, None])[:, 0]).sum().item()
         hits["sufficiency"] += keeps(part(rule.float()) + sae.dec.bias).sum().item()
         hits["sufficiency_random"] += keeps(part(rand.float()) + sae.dec.bias).sum().item()
         hits["sufficiency_all"] += keeps(sae.dec(z)).sum().item()
