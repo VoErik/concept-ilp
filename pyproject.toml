@@ -16,7 +16,6 @@ dependencies = [
     # `uv add --editable ../toolbox`.
     "toolbox[vision] @ git+https://github.com/VoErik/toolbox.git@main",
     "torch>=2.15.0",
-    "torchvision",
 ]
 
 [project.optional-dependencies]

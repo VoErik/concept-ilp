@@ -3,7 +3,7 @@
 A dataset is registered by name (`register_dataset`) with a builder that returns an `ImageSplit`
 (a `toolbox.data.FileListSource`: image files, labels, class names), a default folder and, if the
 model's timm transforms do not fit, its own transforms. This module registers ``folder`` (any
-``<root>/<train|test>/<class>/<image>`` layout); `cub` and `clevr` register theirs when imported.
+``<root>/<train|test>/<class>/<image>`` layout); `clevr` registers ``clevr_hans`` when imported.
 
 `load_data` bundles a dataset's splits with the classifier's transforms (`Data`), which builds
 toolbox loaders (batches are dicts with ``image``, ``label`` and ``path``) and eval views
@@ -30,21 +30,18 @@ class ImageSplit(FileListSource):
         labels (list[int]): 0-based labels.
         classes (list[str]): Class names.
         root (Path | None): The dataset folder (for annotations).
-        ids (list | None): Dataset-specific ids of the images (e.g. CUB image ids), in order.
     """
 
-    def __init__(self, paths, labels, classes, root=None, ids=None):
+    def __init__(self, paths, labels, classes, root=None):
         super().__init__(paths, labels)
         self.classes = list(classes)
         self.root = Path(root) if root is not None else None
-        self.ids = list(ids) if ids is not None else None
 
     def select(self, classes):
         """The images of ``classes`` (names) only, relabeled 0.. in the given order."""
         label = {self.classes.index(c): i for i, c in enumerate(classes)}
         keep = [j for j, y in enumerate(self.labels) if y in label]
-        return ImageSplit([self.paths[j] for j in keep], [label[self.labels[j]] for j in keep], classes,
-                          self.root, [self.ids[j] for j in keep] if self.ids is not None else None)
+        return ImageSplit([self.paths[j] for j in keep], [label[self.labels[j]] for j in keep], classes, self.root)
 
 
 class DatasetSpec(NamedTuple):

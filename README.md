@@ -29,7 +29,7 @@ Settings are `key=value` pairs (nested ones dotted, e.g. `optim.lr=3e-4`; lists 
 file with `--config`; `main.py <stage> -h` lists them with their defaults (they are defined in
 `config.py`). Each stage writes to its own folder, with its settings in `config.yaml`:
 `classifier.safetensors` (the timm model's weights); `sae.pt` and `outputs.pt` (compact concept
-outputs for the training and test images); `ilp_<group>/` with `programs.pl`, `programs.json`,
+outputs for the training and test images); `ilp/` with `programs.pl`, `programs.json`,
 `metrics.json` and the Popper task folders; the corrected `classifier.safetensors`, its concept run and
 `correction.json`. `explain.ipynb` walks through a run picture by picture: the classifier's mistakes,
 where it looks, what the program concepts fire on, the regions each clause binds, confounders
@@ -58,19 +58,18 @@ explanations rest on (below). Code is documented with Google-style docstrings; `
   a square without cropping or flipping (which could remove rule objects or break left/right rules),
   so there is no augmentation. For CLEVR-Hans7, give the `ilp` stage
   `relations=[adjacent,above,left,left_half,right_half]`.
-- `cub200`: CUB-200-2011. `subset` restricts it to groups (last word of the class names, e.g.
-  `Gull Tern`), single classes (`"Blue Jay"`) or `distinct`, a preset of 13 very different species.
 - `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
 
+`classes` (e.g. `classes=["class 0","class 1"]`) keeps only some classes of a dataset.
+
 Datasets are registered by name in `data.py` (`register_dataset`); dataset-specific code lives in
-its own module (`cub.py`, `clevr.py`), which registers its dataset and provides
+its own module (`clevr.py`), which registers its dataset and provides
 `evaluate_explanations`: how concepts are described and how explanations are checked against the
 dataset's annotations.
 
 ## The ILP stage
 
-`main.py ilp` learns a program per class for all classes (`group=all`, the default) or for a group
-of similar classes (e.g. the gulls, `group=Gull`).
+`main.py ilp` learns a program per class.
 
 **Concepts.** Per class, a few concepts are selected (`concepts_per_class`, default 5): by default
 those the classifier relies on most (`selection=causal`), chosen greedily: each step adds the
@@ -92,7 +91,7 @@ region(i12, i12_r40).  c507(i12_r40).  adjacent(i12_r40, i12_r41).  above(i12_r4
 ```
 
 **Examples.** Positives are the training images the classifier assigns to the class, negatives
-those it assigns to the group's other classes, plus `views` (default 4) augmented views of each,
+those it assigns to the other classes, plus `views` (default 4) augmented views of each,
 labeled by the classifier's prediction on that view (cached in `outputs_views<N>.pt`; skipped for
 datasets without augmentation, such as CLEVR-Hans). Each class's Popper task gets at most
 `max_examples` (default 1000) of them, a random sample with at most half positives. Popper runs
@@ -105,7 +104,7 @@ square of the regions per image. The stage prints each task's facts. With all 9,
 training images and dozens of attended 16 x 16 cells per image, a task has millions of facts;
 1000 examples of 2 x 2-cell regions should bring it to a few hundred thousand.
 
-**Evaluation**, on the test images the classifier assigns to the group (a program decides an image
+**Evaluation**, on the test images (a program decides an image
 if one of its clauses holds; if several programs hold, the most precise on the training images
 decides):
 
@@ -121,7 +120,7 @@ decides):
 - `propositional_*`: the same for the propositional baseline, rules of conjunctions of the same
   concepts ("on in an attended region") learned from the same examples, with as many rules per
   class as the programs may have clauses. It answers whether the first-order structure adds anything.
-- `group_classifier_accuracy`, `class_accuracy_train` / `_test`: the classifier itself, as context
+- `classifier_accuracy`, `class_accuracy_train` / `_test`: the classifier itself, as context
   (on CLEVR-Hans, a confounded class drops on the unconfounded test split)
 
 **Dataset annotations** (evaluation only):
@@ -134,10 +133,6 @@ decides):
   the confounded object type, the share of the confounder value in their activations, against
   `clevr_confounder_chance_class_<k>_<value>`, its share among all such test objects. Well above
   chance means the explanation exposes the classifier's shortcut.
-- CUB: `concepts_on_bird` / `rule_concepts_on_bird` (share of activations inside the bird box; all /
-  explanation concepts; `on_bird_chance`: share of regions inside boxes), `concepts_localized` /
-  `rule_concepts_localized` (localized at a part: hit rate at the part >= 0.5 and twice the chance
-  level from randomly paired images). Descriptions say where a concept fires and on which classes.
 
 Clause variables are existential and may bind the same region. Counting objects ("three spheres")
 is out of reach, since regions are patches, not objects.
@@ -188,7 +183,6 @@ classifier with `main.py ilp <out>/<concept run name>`; if the explanation revea
 - `data.py`: dataset registry, image splits, loaders (toolbox sources and `make_loader`)
 - `config.py`: the stages' settings
 - `clevr.py`: CLEVR-Hans, concepts described by objects, comparison with the class rules
-- `cub.py`: CUB-200-2011, class subsets, part-based evaluation
 - `viz.py`: plots for data, predictions, concepts and programs
 - `checks.py`: the invariant checks
 

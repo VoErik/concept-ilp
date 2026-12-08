@@ -211,31 +211,6 @@ def show_concept(dataset, out, concept, k=8, mean=IMAGENET_MEAN, std=IMAGENET_ST
     return show_images(images, titles, ncols=ncols, suptitle=title, maps=_maps(out, concept, top.indices))
 
 
-def show_parts(dataset, indices, regions, mean=IMAGENET_MEAN, std=IMAGENET_STD, ncols=4):
-    """Plot images with their CUB part keypoints, as mapped onto the transformed image.
-
-    Useful to check the part-based evaluation: keypoints should sit on the right body parts.
-
-    Args:
-        dataset (CUB200): The dataset ``regions`` was computed on.
-        indices (Sequence[int]): Items to show.
-        regions (dict): Output of `cub.part_regions`.
-        mean (Sequence[float]): Normalization mean.
-        std (Sequence[float]): Normalization std.
-        ncols (int): Images per row.
-
-    Returns:
-        matplotlib.figure.Figure: The figure.
-    """
-    items = [dataset[int(i)] for i in indices]
-    images = denormalize(torch.stack([img for img, _ in items]), mean, std)
-    names = regions["part_names"]
-    points = [[(*regions["part_xy"][i, p].tolist(), names[p]) for p in range(len(names)) if regions["visible"][i, p]]
-              for i in indices]
-    titles = [_label(int(y), getattr(dataset, "classes", None)) for _, y in items]
-    return show_images(images, titles, ncols=ncols, size=3.0, points=points)
-
-
 def show_clause(dataset, indices, clause, assignments, grid, domains=None, titles=None, mean=IMAGENET_MEAN,
                 std=IMAGENET_STD, ncols=4, suptitle=None):
     """Plot images with the regions an ILP clause binds.

@@ -15,11 +15,10 @@ class ClassifierConfig:
 
     Attributes:
         out: Output folder (required).
-        dataset: Registered dataset: ``cub200``, ``clevr_hans`` or ``folder``.
+        dataset: Registered dataset: ``clevr_hans`` or ``folder``.
         data_root: Data folder; defaults to the dataset's registered one.
-        subset: CUB only: keep these groups (last word of the class names, e.g. ``[Gull, Tern]``),
-            classes (``["Blue Jay"]``), or ``[distinct]`` for a set of very different species.
-        classes: The kept class names (filled in by the stage from ``subset``).
+        classes: Keep only these classes (names, e.g. ``["class 0","class 1"]``); empty: all of them
+            (the stage fills in the names).
         backbone: Any timm model name.
         img_size: Input size.
         pretrained: Start from pretrained weights.
@@ -32,9 +31,8 @@ class ClassifierConfig:
     """
 
     out: str = ""
-    dataset: str = "cub200"
+    dataset: str = "clevr_hans"
     data_root: str | None = None
-    subset: list[str] | None = None
     classes: list[str] | None = None
     backbone: str = "vit_small_patch14_dinov2.lvd142m"
     img_size: int = 224
@@ -79,16 +77,15 @@ class ConceptConfig:
 
 @dataclass
 class ILPConfig:
-    """Stage ``ilp``: learn first-order rules over regions with Popper for a group of classes.
+    """Stage ``ilp``: learn first-order rules over regions with Popper, one program per class.
 
     Attributes:
         concepts: Folder of a concept run (the positional argument).
-        group: ``all`` classes, or a group (last word of the class names, e.g. ``Gull``).
-        concepts_per_class: Concepts selected per class of the group.
+        concepts_per_class: Concepts selected per class.
         selection: ``causal`` (jointly, by their effect on the classifier) or ``frequency`` (the
             most class-specific ones).
         min_share: Causal selection: test concepts on in attended regions of at least this share
-            of the group's images.
+            of the training images.
         views: Augmented views per training image as extra examples (0: none; ignored without
             augmentation).
         relations: Region relations and positions, from ``adjacent above left`` and
@@ -105,7 +102,6 @@ class ILPConfig:
     """
 
     concepts: str = ""
-    group: str = "all"
     concepts_per_class: int = 5
     selection: str = "causal"
     min_share: float = 0.05
@@ -132,7 +128,6 @@ class CorrectConfig:
         flag: Indices of the concepts the classifier should not use, e.g. ``[430,138]``.
         oracle: CLEVR-Hans: instead flag the explanation's concepts that encode a training
             confounder (a simulated user who knows the true rules).
-        group: ``oracle``: the ilp run's group.
         epochs: Passes over the training images.
         lr: Learning rate (AdamW).
         weight: Weight of the invariance term.
@@ -142,7 +137,6 @@ class CorrectConfig:
     out: str = ""
     flag: list[int] | None = None
     oracle: bool = False
-    group: str = "all"
     epochs: int = 5
     lr: float = 1e-4
     weight: float = 1.0
