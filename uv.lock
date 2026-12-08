@@ -2425,7 +2425,7 @@ wheels = [
 [[package]]
 name = "toolbox"
 version = "0.1.0"
-source = { git = "https://github.com/VoErik/toolbox.git?rev=main#b43a1e104bfb09f0ef59d13d877b1968419f031a" }
+source = { git = "https://github.com/VoErik/toolbox.git?rev=main#5ae0ae372d0649099e05dcd73ab296ac2b738fd5" }
 dependencies = [
     { name = "numpy" },
     { name = "pyyaml" },

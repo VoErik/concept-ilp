@@ -1,8 +1,7 @@
 from dataclasses import dataclass, field
 
-from toolbox.optim import OptimizerConfig
-from toolbox.torch.models import VisionModelConfig
-from toolbox.torch.sae import SAEConfig
+from toolbox import OptimizerConfig
+from toolbox.torch import SAEConfig, VisionModelConfig
 
 
 @dataclass
@@ -15,10 +14,10 @@ class ClassifierConfig:
         data_root: Data folder; defaults to the dataset's registered one.
         classes: Keep only these classes (names, e.g. ``["class 0","class 1"]``); empty: all of them
             (the stage fills in the names).
-        model: The classifier (``toolbox.torch.models.VisionModelConfig``; any timm model name).
+        model: The classifier (``toolbox.torch.VisionModelConfig``; any timm model name).
             ``n_classes`` is set from the data. Images are resized to the model's input size.
         epochs: Training epochs.
-        optim: Optimizer of the head (``toolbox.optim.OptimizerConfig``).
+        optim: Optimizer of the head (``toolbox.OptimizerConfig``).
         backbone_lr: Learning rate of the backbone; 0 keeps it frozen.
         batch_size: Images per batch.
         num_workers: Loader worker processes.
@@ -49,7 +48,7 @@ class ConceptConfig:
         layer: The concept site: the layer whose output the SAE decomposes, one vector per patch.
             The default, the output of a ViT-S's second-to-last block, is what its last block
             reads (where the class token attends to the patches); for a CNN e.g. ``layer4``.
-        sae: The SAE (``toolbox.torch.sae.SAEConfig``); ``d_in`` is set from the layer, and
+        sae: The SAE (``toolbox.torch.SAEConfig``); ``d_in`` is set from the layer, and
             ``dead_after`` is capped at the number of training vectors (one pass).
         steps: SAE training steps.
         batch_size: Activation vectors per step.
@@ -65,3 +64,19 @@ class ConceptConfig:
     batch_size: int = 1024
     optim: OptimizerConfig = field(default_factory=lambda: OptimizerConfig(name="adam", lr=1e-3))
     seed: int = 0
+
+
+@dataclass
+class Config:
+    """All stages (``config.yaml``; stage ``all`` runs them in order).
+
+    Attributes:
+        out: Output folder of the run (required for ``all``): the classifier goes to ``out``, the
+            concepts to ``out/concepts``.
+        classifier: Settings of the ``classifier`` stage.
+        concepts: Settings of the ``concepts`` stage.
+    """
+
+    out: str = ""
+    classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
+    concepts: ConceptConfig = field(default_factory=ConceptConfig)
