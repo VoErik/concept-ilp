@@ -547,7 +547,7 @@ requires-dist = [
     { name = "pyyaml" },
     { name = "setuptools", marker = "extra == 'ilp'", specifier = "<81" },
     { name = "timm", specifier = ">=1.0.31" },
-    { name = "toolbox", extras = ["vision"], git = "https://github.com/VoErik/toolbox.git?rev=claude%2Fsweet-franklin-urr5tq" },
+    { name = "toolbox", extras = ["vision"], git = "https://github.com/VoErik/toolbox.git?rev=main" },
     { name = "torch", specifier = ">=2.15.0" },
     { name = "torchvision" },
 ]
@@ -2682,7 +2682,7 @@ wheels = [
 [[package]]
 name = "toolbox"
 version = "0.1.0"
-source = { git = "https://github.com/VoErik/toolbox.git?rev=claude%2Fsweet-franklin-urr5tq#2c4c7f5a41e7d51c23416a792fb9826d45f74d9f" }
+source = { git = "https://github.com/VoErik/toolbox.git?rev=main#a6c15689a243a67c18bd9ef91bb68a8f3f45700d" }
 dependencies = [
     { name = "numpy" },
     { name = "pyyaml" },
