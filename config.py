@@ -77,24 +77,34 @@ class ConceptConfig:
 
 @dataclass
 class ILPConfig:
-    """Stage ``ilp``: learn first-order rules over regions with Popper, one program per class.
+    """Stage ``ilp``: learn first-order rules over entities with Popper, one program per class.
 
     Attributes:
         concepts: Folder of a concept run (the positional argument).
+        out: Subfolder of the concept run for the results.
+        entities: What the rules quantify over (see ``entities.py``): ``grid`` (blocks of pool x pool
+            cells), ``tokens`` (segments of the classifier's own concept-site tokens) or ``scene``
+            (CLEVR-Hans: the scene files' objects, an oracle upper bound).
+        pool: ``grid``: cells per block side (1: single cells).
+        scale: ``tokens``: segment granularity (larger: larger segments).
+        min_size: ``tokens``: minimum segment size in cells.
+        cover: A concept holds for an entity if on in more than this share of its cells (0: any cell).
+        attended: Facts only for the attended entities, the fewest holding this share of the
+            classifier's attention (1: all entities). Default: 0.5 for ``grid`` (many small
+            entities), 1 for ``tokens`` and ``scene`` (a few objects, and a rule may need all of them).
         concepts_per_class: Concepts selected per class.
         selection: ``causal`` (jointly, by their effect on the classifier) or ``frequency`` (the
             most class-specific ones).
-        min_share: Causal selection: test concepts on in attended regions of at least this share
+        min_share: Causal selection: test concepts on in attended cells (half the attention) of at least this share
             of the training images.
         views: Augmented views per training image as extra examples (0: none; ignored without
-            augmentation).
-        relations: Region relations and positions, from ``adjacent above left`` and
+            augmentation and with ``tokens`` or ``scene`` entities).
+        relations: Entity relations and positions, from ``adjacent above left`` and
             ``left_half right_half`` (CLEVR-Hans7: all of them).
-        pool: Regions are blocks of pool x pool cells of the concept site's grid (1: single cells).
         max_examples: Examples per class's Popper task (a random sample, at most half positives).
         jobs: Classes searched in parallel (one process each).
         timeout: Popper search time per class (seconds).
-        max_vars: Popper: variables per clause (the image plus regions).
+        max_vars: Popper: variables per clause (the image plus entities).
         max_body: Popper: body literals per clause.
         max_rules: Clauses per program (and rules per class of the propositional baseline).
         sparsity: Propositional baseline's rule-length penalty.
@@ -102,12 +112,18 @@ class ILPConfig:
     """
 
     concepts: str = ""
+    out: str = "ilp"
+    entities: str = "grid"
+    pool: int = 2
+    scale: float = 1.0
+    min_size: int = 2
+    cover: float = 0.0
+    attended: float | None = None
     concepts_per_class: int = 5
     selection: str = "causal"
     min_share: float = 0.05
     views: int = 4
     relations: list[str] = field(default_factory=lambda: ["adjacent", "above"])
-    pool: int = 2
     max_examples: int = 1000
     jobs: int = 4
     timeout: int = 600
@@ -128,6 +144,7 @@ class CorrectConfig:
         flag: Indices of the concepts the classifier should not use, e.g. ``[430,138]``.
         oracle: CLEVR-Hans: instead flag the explanation's concepts that encode a training
             confounder (a simulated user who knows the true rules).
+        explanation: ``oracle``: the ilp run (its ``out`` subfolder of the concept run) to look at.
         epochs: Passes over the training images.
         lr: Learning rate (AdamW).
         weight: Weight of the invariance term.
@@ -137,6 +154,7 @@ class CorrectConfig:
     out: str = ""
     flag: list[int] | None = None
     oracle: bool = False
+    explanation: str = "ilp"
     epochs: int = 5
     lr: float = 1e-4
     weight: float = 1.0

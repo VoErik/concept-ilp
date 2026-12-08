@@ -1,8 +1,6 @@
 """Concept outputs, the propositional baseline, and causal tests of explanations.
 
 * `encode_dataset`: run classifier + SAE over a dataset and keep compact per-image outputs.
-* `attended_regions`, `attended_concepts`: the regions the classifier reads most, and the
-  concepts on there.
 * `fit_rules`, `rule_metrics`: the propositional baseline (conjunctions of concepts per class).
 * `remove_concepts`, `intervention_test`: does an explanation name what the classifier uses?
 * `describe_concepts`, `class_accuracy`: dataset-independent descriptions; dataset modules (e.g.
@@ -13,8 +11,6 @@ import torch
 import torch.nn.functional as F
 
 from model import RuleLayer
-
-ATTENDED_MASS = 0.5  # attended regions: the fewest regions holding this share of the classifier's attention
 
 
 # --------------------------------------------------------------------------------------------
@@ -73,66 +69,6 @@ def encode_dataset(classifier, sae, loader, device):
 def patch_map(out, concept):
     """Activation of one concept in every region of every image, ``[N, R]`` (0 where off)."""
     return ((out["patch_idx"] == concept) * out["patch_val"].float()).sum(-1)
-
-
-def pool_regions(out, factor):
-    """Merge blocks of ``factor x factor`` regions into one region, for a coarser region grid.
-
-    A merged region holds the active concepts of all its cells (``k * factor**2`` slots, empty
-    slots have activation 0) and their summed attention. On a 16 x 16 ViT grid, ``factor=2`` gives
-    8 x 8 regions: an object spans fewer regions, and relations between regions (whose number grows
-    with the square of the regions per image) get far fewer.
-
-    Args:
-        out (dict): `encode_dataset` output.
-        factor (int): Cells per side of a merged region (1: unchanged).
-
-    Returns:
-        dict: ``out`` with ``patch_idx``, ``patch_val``, ``attention`` and ``grid`` replaced.
-    """
-    if factor == 1:
-        return out
-    rows, cols = out["grid"]
-    new_rows, new_cols = -(-rows // factor), -(-cols // factor)
-    cell = torch.arange(rows * cols)
-    target = (cell // cols // factor) * new_cols + cell % cols // factor  # merged region of each cell
-    slot = (cell // cols % factor) * factor + cell % cols % factor  # its place within the merged region
-    n, _, k = out["patch_idx"].shape
-    idx = torch.zeros(n, new_rows * new_cols, factor * factor, k, dtype=out["patch_idx"].dtype)
-    val = torch.zeros(n, new_rows * new_cols, factor * factor, k, dtype=out["patch_val"].dtype)
-    idx[:, target, slot], val[:, target, slot] = out["patch_idx"], out["patch_val"]
-    attention = torch.zeros(n, new_rows * new_cols).index_add_(1, target, out["attention"].float())
-    return out | dict(patch_idx=idx.flatten(2), patch_val=val.flatten(2), attention=attention.to(out["attention"].dtype),
-                      grid=(new_rows, new_cols))
-
-
-def attended_regions(out, mass=ATTENDED_MASS):
-    """The regions the classifier reads most: per image, the fewest regions holding ``mass`` of its attention.
-
-    Regions tied with the last selected one are included, so with uniform weights (CNNs, whose
-    head averages all cells) every region counts as attended.
-
-    Args:
-        out (dict): `encode_dataset` output.
-        mass (float): Share of the image's total region weight the attended regions must hold.
-
-    Returns:
-        torch.Tensor: ``[N, R]`` bool.
-    """
-    weights = out["attention"].float()
-    sorted_w = weights.sort(-1, descending=True).values
-    before = sorted_w.cumsum(-1) - sorted_w  # weight of the regions ranked above
-    last = ((before < mass * weights.sum(-1, keepdim=True)).sum(-1, keepdim=True) - 1).clamp(min=0)
-    return weights >= sorted_w.gather(-1, last)
-
-
-def attended_concepts(out, mass=ATTENDED_MASS):
-    """``[N, n_concepts]`` binary: concept on in at least one attended region (see `attended_regions`)."""
-    n = len(out["patch_idx"])
-    on = (out["patch_val"] > 0) & attended_regions(out, mass)[..., None]
-    result = torch.zeros(n, out["concepts"].shape[1])
-    result.scatter_add_(1, out["patch_idx"].reshape(n, -1).long(), on.reshape(n, -1).float())
-    return (result > 0).float()
 
 
 # --------------------------------------------------------------------------------------------
