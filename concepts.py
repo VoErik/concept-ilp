@@ -1,0 +1,133 @@
+"""Concepts: the classifier's activations at one layer, decomposed by a sparse autoencoder.
+
+The classifier is a toolbox `VisionModel`; the *concept site* is the output of one of its layers
+(``ConceptConfig.layer``), arranged as one vector per image patch (`VisionModel.spatial_tokens`:
+ViT tokens without the class and register tokens, or CNN feature-map cells). Each SAE latent is
+a concept; concepts never see labels.
+
+* `site_tokens`: logits and concept-site tokens of a batch.
+* `cache_activations`: all concept-site vectors of a dataset (the SAE's training data).
+* `encode_dataset`: run classifier + SAE over a dataset and keep compact per-image outputs.
+* `patch_map`, `active_concepts`: where a concept is on in each image; which concepts are on in one image.
+* `class_accuracy`, `describe_concepts`: the classifier per class; concepts by the classes they fire on.
+"""
+
+import torch
+import torch.nn.functional as F
+
+
+def site_tokens(model, x, layer):
+    """The logits and the concept-site tokens of a batch.
+
+    Args:
+        model (toolbox.torch.models.VisionModel): The classifier.
+        x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
+        layer (str): Layer whose output is the concept site.
+
+    Returns:
+        tuple: ``(logits [B, classes], tokens [B, R, D], grid (rows, cols))``.
+    """
+    out = model.run_with_features(x, layers=layer)
+    tokens, grid = model.spatial_tokens(out.features)
+    return out.logits, tokens, grid
+
+
+@torch.no_grad()
+def cache_activations(model, loader, layer, device):
+    """All concept-site vectors of a loader's images, ``[images * R, D]`` float16 on the CPU."""
+    model.eval()
+    chunks = []
+    for batch in loader:
+        _, tokens, _ = site_tokens(model, batch["image"].to(device), layer)
+        chunks.append(tokens.flatten(0, 1).half().cpu())
+    return torch.cat(chunks)
+
+
+@torch.no_grad()
+def encode_dataset(model, sae, loader, layer, device):
+    """Run the classifier and the SAE over a dataset and keep compact per-image outputs.
+
+    Patch-level latents would not fit in memory for a whole dataset (images x patches x
+    concepts), so only each patch's k strongest concepts are kept.
+
+    Args:
+        model (toolbox.torch.models.VisionModel): The classifier.
+        sae (toolbox.torch.sae.SparseAutoencoder): Trained SAE (eval mode).
+        loader (DataLoader): Unshuffled loader (`data.Data.loader`); outputs follow its order.
+        layer (str): The concept site.
+        device (torch.device): Device to run on.
+
+    Returns:
+        dict: ``logits`` ``[N, classes]``; ``labels`` ``[N]``; ``concepts`` ``[N, n_concepts]``
+        binary (on in some patch); ``strength`` ``[N, n_concepts]`` (strongest patch);
+        ``patch_idx`` / ``patch_val`` ``[N, R, k]`` (each patch's k strongest concepts and their
+        activations, k from the SAE's config); ``grid`` ``(rows, cols)``; ``sae_fvu`` (share of
+        the activations' variance the SAE fails to reconstruct).
+    """
+    model.eval()
+    keys = ["logits", "labels", "concepts", "strength", "patch_idx", "patch_val"]
+    out = {key: [] for key in keys}
+    sse = total_sq = count = 0.0
+    total = 0
+    for batch in loader:
+        logits, acts, grid = site_tokens(model, batch["image"].to(device), layer)
+        recon, z = sae(acts)
+        val, idx = z.topk(sae.cfg.k, dim=-1)
+        out["logits"].append(logits.cpu())
+        out["labels"].append(torch.as_tensor(batch["label"]))
+        out["concepts"].append((z > 0).any(1).float().cpu())
+        out["strength"].append(z.max(1).values.cpu())
+        out["patch_idx"].append(idx.int().cpu())
+        out["patch_val"].append(val.half().cpu())
+        a = acts.reshape(-1, acts.shape[-1]).double()
+        sse += (recon.reshape(a.shape).double() - a).pow(2).sum().item()
+        total_sq += a.pow(2).sum().item()
+        total = total + a.sum(0)
+        count += len(a)
+    result = {key: torch.cat(value) for key, value in out.items()}
+    result["grid"] = grid
+    result["sae_fvu"] = sse / (total_sq - (total.pow(2).sum() / count).item())
+    return result
+
+
+def patch_map(out, concept):
+    """Activation of one concept in every patch of every image, ``[N, R]`` (0 where off)."""
+    return ((out["patch_idx"] == concept) * out["patch_val"].float()).sum(-1)
+
+
+def active_concepts(out, i):
+    """The concepts on in image ``i``, strongest first: ``[(concept, activation in its strongest patch)]``."""
+    on = out["concepts"][i].nonzero().flatten()
+    strength = out["strength"][i, on].float()
+    order = strength.argsort(descending=True)
+    return list(zip(on[order].tolist(), strength[order].tolist()))
+
+
+def class_accuracy(out, class_names):
+    """The classifier's accuracy per true class, ``{class name: accuracy}`` (on the output's images)."""
+    preds, labels = out["logits"].argmax(-1), out["labels"]
+    return {name: (preds[labels == k] == k).float().mean().item()
+            for k, name in enumerate(class_names) if (labels == k).any()}
+
+
+def describe_concepts(out, class_names, top=2):
+    """A short, factual description of every concept: the classes it fires on.
+
+    Gives the share of the concept's images per class for its ``top`` classes, e.g.
+    ``"class 0 80%, class 2 10%"``. Dataset modules can describe it better, e.g. by the objects it
+    fires on (`clevr.concept_objects`).
+
+    Args:
+        out (dict): `encode_dataset` output.
+        class_names (list[str]): Class names.
+        top (int): Number of classes to name.
+
+    Returns:
+        list[str]: One description per concept (``"never on"`` for dead concepts).
+    """
+    concepts = out["concepts"].float()
+    per_class = F.one_hot(out["labels"], len(class_names)).float().T @ concepts  # [classes, n_concepts]
+    share = per_class / concepts.sum(0).clamp(min=1)
+    values, classes = share.topk(min(top, len(class_names)), dim=0)
+    return [", ".join(f"{class_names[k]} {v:.0%}" for v, k in zip(values[:, c].tolist(), classes[:, c].tolist()))
+            if concepts[:, c].any() else "never on" for c in range(concepts.shape[1])]

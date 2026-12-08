@@ -1,12 +1,12 @@
-"""Plots for inspecting data, predictions, concepts and ILP programs.
+"""Plots for inspecting data, predictions and concepts.
 
 Every function returns a closed matplotlib ``Figure``, so a notebook shows it exactly once: as the
 cell's last expression, or with ``display(fig)`` (e.g. in a loop). Scripts can call
 ``fig.savefig(path)``. Images are expected as produced by the datasets (normalized
 ``[C, H, W]`` tensors) and are denormalized with the model's ``mean`` / ``std``.
 
-Patch-level concept activations are drawn over the image: regions where the concept is off are
-darkened, regions where it is on keep their colors and are outlined.
+Patch-level concept activations are drawn over the image: patches where the concept is off are
+darkened, patches where it is on keep their colors and are outlined.
 
 Charts (`show_bars`, `show_shares`) use a fixed, colorblind-safe series order (blue, orange, aqua),
 print their values on the marks, and keep text in neutral inks.
@@ -20,13 +20,12 @@ import torch
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Rectangle
 
-from evaluate import patch_map
+from concepts import active_concepts, patch_map
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 SERIES_COLORS = ("#257de0", "#f47230", "#00b894")  # categorical slots, always assigned in this order
 TEXT, TEXT_SECONDARY, GRID = "#191919", "#666666", "#e5e5e5"
-WITNESS = "#f47230"  # outline of the entities an ILP clause is bound to (see `show_clause`)
 
 
 def denormalize(images, mean=IMAGENET_MEAN, std=IMAGENET_STD):
@@ -77,7 +76,7 @@ def show_images(images, titles=None, colors=None, ncols=8, size=2.0, suptitle=No
         if maps is not None and maps[i] is not None:
             on = maps[i] > 0
             shade = torch.zeros(*on.shape, 4)
-            shade[..., 3] = (~on).float() * 0.7  # darken regions where the concept is off
+            shade[..., 3] = (~on).float() * 0.7  # darken patches where the concept is off
             ax.imshow(shade.numpy(), extent=(0, w, h, 0), interpolation="nearest")
             rows, cols = on.shape
             for r, c in on.nonzero().tolist():
@@ -191,13 +190,13 @@ def show_concept(dataset, out, concept, k=8, mean=IMAGENET_MEAN, std=IMAGENET_ST
 
     Args:
         dataset (Dataset): The dataset ``out`` was computed on (unshuffled, eval transform).
-        out (dict): Output of `evaluate.encode_dataset` on ``dataset``.
+        out (dict): Output of `concepts.encode_dataset` on ``dataset``.
         concept (int): Concept index.
         k (int): Number of images.
         mean (Sequence[float]): Normalization mean.
         std (Sequence[float]): Normalization std.
         ncols (int): Images per row.
-        description (str, optional): Shown in the figure title, e.g. from `evaluate.describe_concepts`.
+        description (str, optional): Shown in the figure title, e.g. from `concepts.describe_concepts`.
 
     Returns:
         matplotlib.figure.Figure: The figure; titles show activation and class.
@@ -211,83 +210,32 @@ def show_concept(dataset, out, concept, k=8, mean=IMAGENET_MEAN, std=IMAGENET_ST
     return show_images(images, titles, ncols=ncols, suptitle=title, maps=_maps(out, concept, top.indices))
 
 
-def _outline(ax, cells, cols, cell_w, cell_h, **style):
-    """Draw the outline of a set of grid cells (the edges between member and non-member cells)."""
-    cells = set(cells)
-    for c in cells:
-        y, x = divmod(c, cols)
-        x0, y0, x1, y1 = x * cell_w, y * cell_h, (x + 1) * cell_w, (y + 1) * cell_h
-        if y == 0 or c - cols not in cells:
-            ax.add_line(Line2D([x0, x1], [y0, y0], **style))
-        if c + cols not in cells:
-            ax.add_line(Line2D([x0, x1], [y1, y1], **style))
-        if x == 0 or c - 1 not in cells:
-            ax.add_line(Line2D([x0, x0], [y0, y1], **style))
-        if x == cols - 1 or c + 1 not in cells:
-            ax.add_line(Line2D([x1, x1], [y0, y1], **style))
-
-
-def show_clause(dataset, indices, clause, assignments, scenes, domains=None, titles=None, mean=IMAGENET_MEAN,
-                std=IMAGENET_STD, ncols=4, suptitle=None):
-    """Plot images with the entities an ILP clause binds.
-
-    A clause's variables are existential: ``c751(A)`` holds if *some* entity A has concept 751, and
-    one satisfying assignment (the witness) suffices. Each witness entity (a grid block or an
-    object, see `entities`) gets a thick orange outline and a label with its variable and the
-    predicates the clause requires there, e.g. ``"A: c10 c60"``. With ``domains``, every entity a
-    variable could be bound to (its unary literals hold there) stays bright; all other cells are
-    darkened.
+def show_active_concepts(dataset, out, index, top=8, mean=IMAGENET_MEAN, std=IMAGENET_STD, ncols=8,
+                         descriptions=None):
+    """Plot one image's strongest active concepts, each over the image where it is on.
 
     Args:
-        dataset (Dataset): The dataset the scenes were computed on (eval transform).
-        indices (Sequence[int]): Items to show.
-        clause (list[tuple[str, tuple[int, ...]]]): Clause body, as from `ilp.run_popper`.
-        assignments (Sequence[dict[int, int]]): Per image the entity of each variable, from
-            `ilp.clause_assignment`.
-        scenes (Sequence[entities.Scene]): Per image its scene (entity cells and the grid).
-        domains (Sequence[dict[int, list[int]]], optional): Per image the candidate entities of each
-            variable, from `ilp.variable_domains`.
-        titles (Sequence[str], optional): One title per image.
+        dataset (Dataset): The dataset ``out`` was computed on (unshuffled, eval transform).
+        out (dict): Output of `concepts.encode_dataset` on ``dataset``.
+        index (int): The image.
+        top (int): Number of concepts (strongest first, see `concepts.active_concepts`).
         mean (Sequence[float]): Normalization mean.
         std (Sequence[float]): Normalization std.
-        ncols (int): Images per row.
-        suptitle (str, optional): Figure title, e.g. the clause as text.
+        ncols (int): Panels per row.
+        descriptions (Sequence[str], optional): Per concept a description for its panel title.
 
     Returns:
-        matplotlib.figure.Figure: The figure.
+        matplotlib.figure.Figure: The image, then one panel per concept.
     """
-    names = "IABCDEFGH"  # as in `ilp.format_program`
-    required = {}
-    for pred, args in clause:
-        if len(args) == 1:
-            required.setdefault(args[0], []).append(pred)
-    images = denormalize(torch.stack([dataset[int(i)][0] for i in indices]), mean, std)
-    maps = []
-    for n, (assignment, scene) in enumerate(zip(assignments, scenes)):
-        rows, cols = scene.grid
-        bright = torch.zeros(rows * cols)
-        bound = set(assignment.values()) | {e for es in (domains[n].values() if domains is not None else []) for e in es}
-        for e in bound:
-            bright[list(scene.cells[e])] = 1
-        maps.append(bright.view(rows, cols))
-    fig = show_images(images, titles, ncols=ncols, size=3.0, suptitle=suptitle, maps=maps)
-    _, h, w = images[0].shape
-    for ax, assignment, scene in zip(fig.axes, assignments, scenes):
-        rows, cols = scene.grid
-        cell_w, cell_h = w / cols, h / rows
-        by_entity = {}
-        for v, e in sorted(assignment.items()):
-            by_entity.setdefault(e, []).append(f"{names[v]}: {' '.join(sorted(required.get(v, [])))}".strip())
-        for e, labels in by_entity.items():
-            cells = scene.cells[e]
-            _outline(ax, cells, cols, cell_w, cell_h, color=WITNESS, linewidth=2.5)
-            top = min(c // cols for c in cells)
-            x = sum(c % cols + 0.5 for c in cells) / len(cells)
-            above = top > 0  # label above the witness, or below it in the first row
-            y = top * cell_h - 1 if above else (max(c // cols for c in cells) + 1) * cell_h + 1
-            ax.text(x * cell_w, y, "\n".join(labels), ha="center", va="bottom" if above else "top", fontsize=7,
-                    color=TEXT, bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
-    return fig
+    image, label = dataset[int(index)]
+    shown = active_concepts(out, int(index))[:top]
+    images = denormalize(image[None], mean, std).expand(len(shown) + 1, -1, -1, -1)
+    titles = [f"image {index} | {_label(int(label), getattr(dataset, 'classes', None))}"]
+    titles += [f"c{c} {a:.2f}" + (f": {descriptions[c]}" if descriptions is not None else "") for c, a in shown]
+    rows, cols = out["grid"]
+    maps = [None] + [patch_map(out, c)[int(index)].view(rows, cols) for c, _ in shown]
+    return show_images(images, titles, ncols=ncols, suptitle=f"Image {index}: its {len(shown)} strongest concepts",
+                       maps=maps)
 
 
 def show_bars(groups, series, title=None, ylabel=None, reference=None, reference_label="chance", ylim=(0, 1),

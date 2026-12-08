@@ -1,13 +1,12 @@
 [project]
 name = "concept-ilp"
 version = "0.1.0"
-description = "Explain an image classifier with first-order rules (Popper) over its own SAE concepts"
+description = "Concepts of a trained image classifier: an SAE on its patch activations, shown in the images"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "jupyter>=1.1.1",
     "matplotlib>=3.11.2",
-    "pandas>=3.1.1",
     "pillow",
     "pyyaml",
     "timm>=1.0.31",
@@ -18,10 +17,3 @@ dependencies = [
     "torch>=2.15.0",
 ]
 
-[project.optional-dependencies]
-# Stage 4 (main.py ilp). Popper's Prolog bridge (janus-swi) needs SWI-Prolog >= 9.1.12 installed.
-ilp = [
-    "clingo",
-    "popper-ilp @ git+https://github.com/logic-and-learning-lab/Popper@v4.4.0",
-    "setuptools<81",
-]
