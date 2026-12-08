@@ -19,7 +19,9 @@ classifier symbolically; how concepts become rules is left open.
 3. **Per sample**: the stage stores, for the training and test images, which concepts are on in
    each image and each patch's strongest concepts (`outputs.pt`, see `concepts.encode_dataset`).
 4. **In the images**: `explain.ipynb` shows the classifier's mistakes, single images with their
-   active concepts, each concept on the images where it fires most strongly, and on CLEVR-Hans what
+   active concepts, the active concepts the gradient of the predicted class points to
+   (`concepts.concept_gradients`, gradient x activation per concept), each concept on the images where it fires
+   most strongly, and on CLEVR-Hans what
    the concepts fire on (object attributes from the scene files).
 
 ```bash
