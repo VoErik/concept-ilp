@@ -5,7 +5,8 @@ with every concept shown where it fires in the images. This is the foundation fo
 classifier symbolically; how concepts become rules is left open.
 
 1. **Classifier**: the model to explain, any timm model as a toolbox `VisionModel`
-   (`create_vision_model`; default: frozen DINOv2 ViT-S/14 with 4 registers and a linear head).
+   (`create_vision_model`; default: DINOv2 ViT-S/14 with 4 registers and a linear head, fine-tuned
+   in bf16; `classifier.backbone_lr=0` trains only the head).
    Images are resized to the model's input size (518 px for DINOv2, a 37 x 37 patch grid).
    Training reports per epoch the loss, the training accuracy and the accuracy on the validation
    split (on CLEVR-Hans confounded like the training split), and at the end the test accuracy.
