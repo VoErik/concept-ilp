@@ -6,13 +6,14 @@ architecture, and every explanation is checked against it (fidelity and causal t
 
 1. **Classifier**: the model to explain, any timm classifier (default: frozen DINOv2 ViT-S/14 at
    224 px with a linear head).
-2. **Concepts**: a TopK sparse autoencoder (SAE, from the toolbox) trained on the classifier's region activations; each
+2. **Concepts**: a TopK sparse autoencoder (SAE, from the toolbox) trained on the classifier's patch activations; each
    latent is a concept, and concepts never see labels. The *concept site* is on the classifier's
    causal path: for ViTs the patch tokens entering the last block (the CLS token reads them there),
    for CNNs the cells of the last feature map (the head pools them).
 3. **ILP**: per class, a Prolog program learned with [Popper](https://github.com/logic-and-learning-lab/Popper)
-   over the concepts in the regions the classifier attends to, reproducing the classifier's
-   predictions, e.g. `class_0(I) :- region(I, A), c751(A), region(I, B), c138(B), c430(B).`
+   over the concepts in the entities (grid blocks or objects) the classifier attends to,
+   reproducing the classifier's predictions, e.g.
+   `class_0(I) :- object(I, A), c751(A), object(I, B), c138(B), c430(B), neq(A, B).`
 4. **Correction** (optional): fine-tune the classifier so that it no longer relies on concepts
    flagged in its explanation, e.g. a confounder; then explain it again.
 
@@ -29,10 +30,10 @@ Settings are `key=value` pairs (nested ones dotted, e.g. `optim.lr=3e-4`; lists 
 file with `--config`; `main.py <stage> -h` lists them with their defaults (they are defined in
 `config.py`). Each stage writes to its own folder, with its settings in `config.yaml`:
 `classifier.safetensors` (the timm model's weights); `sae.pt` and `outputs.pt` (compact concept
-outputs for the training and test images); `ilp/` with `programs.pl`, `programs.json`,
+outputs for the training and test images); `ilp/` (the ilp stage's `out`) with `programs.pl`, `programs.json`, `entities.pt`,
 `metrics.json` and the Popper task folders; the corrected `classifier.safetensors`, its concept run and
 `correction.json`. `explain.ipynb` walks through a run picture by picture: the classifier's mistakes,
-where it looks, what the program concepts fire on, the regions each clause binds, confounders
+where it looks, what the program concepts fire on, the entities each clause binds, confounders
 (CLEVR-Hans), causal tests, and the classifier before and after a correction. `uv run checks.py` checks the invariants the
 explanations rest on (below). Code is documented with Google-style docstrings; `main.py -h` and
 `main.py <stage> -h` list all options.
@@ -78,31 +79,51 @@ class the most probability on its training images. Choosing jointly also finds c
 matter together (redundant evidence). `selection=frequency` takes the most class-specific ones
 instead, as an ablation.
 
-**Facts.** Regions are blocks of `pool` x `pool` cells of the concept site's grid (default 2:
-a 16 x 16 ViT grid becomes 8 x 8). Each image becomes facts over its *attended* regions (the fewest
-regions holding half of the patch tokens' contribution to the CLS token in the last block: attention
-weight times value, through the output projection; for CNNs all regions) that
-hold a selected concept,
-plus relations between regions (`relations`, default `[adjacent,above]`; also `left`, and the
-positions `left_half` / `right_half`; `above` also means "behind" in CLEVR scenes):
+**Entities.** The rules quantify over entities, sets of cells of the concept site's grid
+(`entities.py`). How cells are grouped is the domain of discourse; the predicates on the entities
+still come from the classifier and its SAE. `entities` chooses the grouping:
+
+- `grid` (default): blocks of `pool` x `pool` cells (default 2: a 16 x 16 ViT grid becomes 8 x 8
+  blocks), predicate `region`. No notion of objects.
+- `tokens`: segments of the classifier's own concept-site tokens (Felzenszwalb & Huttenlocher's
+  graph segmentation on the cosine distances between neighboring tokens; `scale` sets the
+  granularity, `min_size` the smallest segment), predicate `object`. Model-intrinsic: no labels, no
+  external model, nothing about the task.
+- `scene` (CLEVR-Hans): the objects of the scene files, predicate `object`. An oracle, as the upper
+  bound for the other groupings.
+
+A concept holds for an entity if it is on in any of its cells (or in more than a share `cover` of
+them). On CLEVR-Hans, `clevr_entities_object_iou` (per object the best IoU with an entity) and
+`clevr_entities_entity_purity` (per entity the share of its cells on one object) say how close a
+grouping comes to the objects.
+
+**Facts.** Each image becomes facts over its *attended* entities that hold a selected concept: the
+fewest entities holding a share `attended` of the patch tokens' contribution to the CLS token in the
+last block (attention weight times value, through the output projection; for CNNs all cells count
+the same), ranked by contribution per cell. By default half for `grid` and all entities for `tokens`
+and `scene` (a few objects, and a rule may need all of them). Relations between entities
+(`relations`, default `[adjacent,above]`; also `left`, and the positions `left_half` /
+`right_half`) are defined on cell sets: `adjacent`: some cells are 8-neighbors; `above` / `left` and
+the halves: by the centroids (`above` also means "behind" in CLEVR scenes). For single cells they
+are the cell relations.
 
 ```prolog
-region(i12, i12_r40).  c507(i12_r40).  adjacent(i12_r40, i12_r41).  above(i12_r40, i12_r73).
+region(i12, i12_e40).  c507(i12_e40).  adjacent(i12_e40, i12_e41).  above(i12_e40, i12_e73).
 ```
 
 **Examples.** Positives are the training images the classifier assigns to the class, negatives
 those it assigns to the other classes, plus `views` (default 4) augmented views of each,
 labeled by the classifier's prediction on that view (cached in `outputs_views<N>.pt`; skipped for
-datasets without augmentation, such as CLEVR-Hans). Each class's Popper task gets at most
+datasets without augmentation, such as CLEVR-Hans, and for `tokens` and `scene` entities). Each class's Popper task gets at most
 `max_examples` (default 1000) of them, a random sample with at most half positives. Popper runs
 in noisy mode with at most `max_rules` clauses per program, `jobs` (default 4) classes in
 parallel, for at most `timeout` seconds (default 600).
 
 **Runtime.** Popper's runtime grows about linearly with the number of background facts (1.5 to
-2.5 s per 10,000 facts on synthetic CLEVR-like tasks), and relations between regions grow with the
-square of the regions per image. The stage prints each task's facts. With all 9,000 CLEVR-Hans3
+2.5 s per 10,000 facts on synthetic CLEVR-like tasks), and relations between entities grow with the
+square of the entities per image. The stage prints each task's facts. With all 9,000 CLEVR-Hans3
 training images and dozens of attended 16 x 16 cells per image, a task has millions of facts;
-1000 examples of 2 x 2-cell regions should bring it to a few hundred thousand.
+1000 examples of 2 x 2-cell blocks should bring it to a few hundred thousand, and objects far fewer.
 
 **Evaluation**, on the test images (a program decides an image
 if one of its clauses holds; if several programs hold, the most precise on the training images
@@ -118,7 +139,7 @@ decides):
   concepts preserves the decision; `_random`: the same with as many random active concepts;
   `ilp_sufficiency_all`: all concepts kept, SAE reconstruction error dropped
 - `propositional_*`: the same for the propositional baseline, rules of conjunctions of the same
-  concepts ("on in an attended region") learned from the same examples, with as many rules per
+  concepts ("on in an attended entity") learned from the same examples, with as many rules per
   class as the programs may have clauses. It answers whether the first-order structure adds anything.
 - `classifier_accuracy`, `class_accuracy_train` / `_test`: the classifier itself, as context
   (on CLEVR-Hans, a confounded class drops on the unconfounded test split)
@@ -134,8 +155,9 @@ decides):
   `clevr_confounder_chance_class_<k>_<value>`, its share among all such test objects. Well above
   chance means the explanation exposes the classifier's shortcut.
 
-Clause variables are existential and may bind the same region. Counting objects ("three spheres")
-is out of reach, since regions are patches, not objects.
+Clause variables are existential and may bind the same entity unless the clause says `neq(A, B)`.
+With object entities, rules can count ("three spheres": three `neq` objects, within `max_vars`);
+with grid blocks they cannot, since an object spans several blocks.
 
 ## Correction
 
@@ -164,25 +186,29 @@ classifier with `main.py ilp <out>/<concept run name>`; if the explanation revea
 1. `finish(*split(x))` reproduces the classifier's output exactly (ViTs with and without register
    tokens, ResNet, ConvNeXt, Swin), so concepts are read and edited on the model's own computation
    (for ViTs, `split` returns what a toolbox hook on the last block's input sees);
-2. the region weights that define attended regions equal the patch tokens' contributions to the CLS
+2. the patch weights that define attended entities equal the patch tokens' contributions to the CLS
    token, computed from timm's own attention weights and values;
 3. removing no concepts leaves the logits unchanged, and removing all leaves the SAE's bias plus its
    reconstruction error;
-4. pooling regions sums concept activations and attention over each block of cells;
-5. the clause matcher used for evaluation agrees with SWI-Prolog on random facts and clauses with
-   all relations and positions.
+4. grid blocks partition the grid (also when it does not divide evenly), a scene's attended
+   entities hold exactly the concepts on in their cells, on single cells the relations are the cell
+   relations, and the token segmentation recovers synthetic objects;
+5. the clause matcher used for evaluation agrees with SWI-Prolog on random facts (overlapping
+   multi-cell entities, `region` and `object`) and clauses with all relations and positions.
 
 ## Files
 
 - `model.py`: classifier (a toolbox `VisionModel`) with `split` / `finish` at the concept site, rule
   layer (baseline)
-- `evaluate.py`: concept outputs, attended regions, the propositional baseline, causal tests
+- `entities.py`: what the rules quantify over: groupings (grid, token segments), scenes, relations
+- `evaluate.py`: concept outputs, the propositional baseline, causal tests
 - `ilp.py`: concept selection, Popper tasks, the clause matcher
 - `correct.py`: correction with feedback on the explanation
 - `main.py`: the stages
 - `data.py`: dataset registry, image splits, loaders (toolbox sources and `make_loader`)
 - `config.py`: the stages' settings
-- `clevr.py`: CLEVR-Hans, concepts described by objects, comparison with the class rules
+- `clevr.py`: CLEVR-Hans, concepts described by objects, comparison with the class rules, oracle
+  entities and how well a grouping matches the objects
 - `viz.py`: plots for data, predictions, concepts and programs
 - `checks.py`: the invariant checks
 

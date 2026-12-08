@@ -26,7 +26,7 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 SERIES_COLORS = ("#257de0", "#f47230", "#00b894")  # categorical slots, always assigned in this order
 TEXT, TEXT_SECONDARY, GRID = "#191919", "#666666", "#e5e5e5"
-WITNESS = "#f47230"  # frame of the regions an ILP clause is bound to (see `show_clause`)
+WITNESS = "#f47230"  # outline of the entities an ILP clause is bound to (see `show_clause`)
 
 
 def denormalize(images, mean=IMAGENET_MEAN, std=IMAGENET_STD):
@@ -211,25 +211,42 @@ def show_concept(dataset, out, concept, k=8, mean=IMAGENET_MEAN, std=IMAGENET_ST
     return show_images(images, titles, ncols=ncols, suptitle=title, maps=_maps(out, concept, top.indices))
 
 
-def show_clause(dataset, indices, clause, assignments, grid, domains=None, titles=None, mean=IMAGENET_MEAN,
-                std=IMAGENET_STD, ncols=4, suptitle=None):
-    """Plot images with the regions an ILP clause binds.
+def _outline(ax, cells, cols, cell_w, cell_h, **style):
+    """Draw the outline of a set of grid cells (the edges between member and non-member cells)."""
+    cells = set(cells)
+    for c in cells:
+        y, x = divmod(c, cols)
+        x0, y0, x1, y1 = x * cell_w, y * cell_h, (x + 1) * cell_w, (y + 1) * cell_h
+        if y == 0 or c - cols not in cells:
+            ax.add_line(Line2D([x0, x1], [y0, y0], **style))
+        if c + cols not in cells:
+            ax.add_line(Line2D([x0, x1], [y1, y1], **style))
+        if x == 0 or c - 1 not in cells:
+            ax.add_line(Line2D([x0, x0], [y0, y1], **style))
+        if x == cols - 1 or c + 1 not in cells:
+            ax.add_line(Line2D([x1, x1], [y0, y1], **style))
 
-    A clause's variables are existential: ``c751(A)`` holds if *some* region A has concept 751, and
-    one satisfying assignment (the witness) suffices. Each witness region gets a thick orange frame
-    and a label with its variable and the predicates the clause requires there, e.g.
-    ``"A: c10 c60"``. With ``domains``, every region a variable could be bound to (its unary
-    literals hold there) stays bright with a thin yellow outline; all other regions are darkened.
+
+def show_clause(dataset, indices, clause, assignments, scenes, domains=None, titles=None, mean=IMAGENET_MEAN,
+                std=IMAGENET_STD, ncols=4, suptitle=None):
+    """Plot images with the entities an ILP clause binds.
+
+    A clause's variables are existential: ``c751(A)`` holds if *some* entity A has concept 751, and
+    one satisfying assignment (the witness) suffices. Each witness entity (a grid block or an
+    object, see `entities`) gets a thick orange outline and a label with its variable and the
+    predicates the clause requires there, e.g. ``"A: c10 c60"``. With ``domains``, every entity a
+    variable could be bound to (its unary literals hold there) stays bright; all other cells are
+    darkened.
 
     Args:
-        dataset (Dataset): The dataset the regions were computed on (eval transform).
+        dataset (Dataset): The dataset the scenes were computed on (eval transform).
         indices (Sequence[int]): Items to show.
         clause (list[tuple[str, tuple[int, ...]]]): Clause body, as from `ilp.run_popper`.
-        assignments (Sequence[dict[int, int]]): Per image the region of each variable, from
+        assignments (Sequence[dict[int, int]]): Per image the entity of each variable, from
             `ilp.clause_assignment`.
-        grid (tuple[int, int]): Region grid ``(rows, cols)``.
-        domains (Sequence[dict[int, list[int]]], optional): Per image the candidate regions of each
-            variable, from `ilp.variable_regions`.
+        scenes (Sequence[entities.Scene]): Per image its scene (entity cells and the grid).
+        domains (Sequence[dict[int, list[int]]], optional): Per image the candidate entities of each
+            variable, from `ilp.variable_domains`.
         titles (Sequence[str], optional): One title per image.
         mean (Sequence[float]): Normalization mean.
         std (Sequence[float]): Normalization std.
@@ -244,30 +261,32 @@ def show_clause(dataset, indices, clause, assignments, grid, domains=None, title
     for pred, args in clause:
         if len(args) == 1:
             required.setdefault(args[0], []).append(pred)
-    rows, cols = grid
     images = denormalize(torch.stack([dataset[int(i)][0] for i in indices]), mean, std)
     maps = []
-    for n, assignment in enumerate(assignments):
+    for n, (assignment, scene) in enumerate(zip(assignments, scenes)):
+        rows, cols = scene.grid
         bright = torch.zeros(rows * cols)
-        bright[list(assignment.values())] = 1
-        for regions in (domains[n].values() if domains is not None else []):
-            bright[list(regions)] = 1
+        bound = set(assignment.values()) | {e for es in (domains[n].values() if domains is not None else []) for e in es}
+        for e in bound:
+            bright[list(scene.cells[e])] = 1
         maps.append(bright.view(rows, cols))
     fig = show_images(images, titles, ncols=ncols, size=3.0, suptitle=suptitle, maps=maps)
     _, h, w = images[0].shape
-    cell_w, cell_h = w / cols, h / rows
-    for ax, assignment in zip(fig.axes, assignments):
-        by_region = {}
-        for v, r in sorted(assignment.items()):
-            by_region.setdefault(r, []).append(f"{names[v]}: {' '.join(sorted(required.get(v, [])))}".strip())
-        for r, labels in by_region.items():
-            y, x = divmod(r, cols)
-            ax.add_patch(Rectangle((x * cell_w, y * cell_h), cell_w, cell_h, fill=False, edgecolor=WITNESS,
-                                   linewidth=2.5))
-            above = y > 0  # label above the witness, or below it in the first row
-            ax.text((x + 0.5) * cell_w, y * cell_h - 1 if above else (y + 1) * cell_h + 1, "\n".join(labels),
-                    ha="center", va="bottom" if above else "top", fontsize=7, color=TEXT,
-                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
+    for ax, assignment, scene in zip(fig.axes, assignments, scenes):
+        rows, cols = scene.grid
+        cell_w, cell_h = w / cols, h / rows
+        by_entity = {}
+        for v, e in sorted(assignment.items()):
+            by_entity.setdefault(e, []).append(f"{names[v]}: {' '.join(sorted(required.get(v, [])))}".strip())
+        for e, labels in by_entity.items():
+            cells = scene.cells[e]
+            _outline(ax, cells, cols, cell_w, cell_h, color=WITNESS, linewidth=2.5)
+            top = min(c // cols for c in cells)
+            x = sum(c % cols + 0.5 for c in cells) / len(cells)
+            above = top > 0  # label above the witness, or below it in the first row
+            y = top * cell_h - 1 if above else (max(c // cols for c in cells) + 1) * cell_h + 1
+            ax.text(x * cell_w, y, "\n".join(labels), ha="center", va="bottom" if above else "top", fontsize=7,
+                    color=TEXT, bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
     return fig
 
 

@@ -11,6 +11,9 @@ shape). Mapping the objects onto the region grid tells, for each concept, which 
 on. This is evaluated on the test split, where the confounders are absent, so a concept for
 "large gray cube" can be told apart from one for "large cube".
 
+The scene files also give the oracle entities for the ``ilp`` stage (`scene_entities`), and
+`entity_agreement` measures how close any grouping comes to the objects.
+
 Importing this module registers the ``clevr_hans`` dataset (see `data.register_dataset`).
 """
 
@@ -137,6 +140,55 @@ def region_objects(objects, grid, image_size=(480, 320)):
             x, y, w, h = objs[j]["bbox"]
             result[i, (cx >= x) & (cx <= x + w) & (cy >= y) & (cy <= y + h)] = j
     return result
+
+
+def scene_entities(split, grid):
+    """The objects of a split's scene file as entities (an oracle grouping, see `entities`).
+
+    Each object is the set of cells that show it (`region_objects`); objects hidden behind
+    others hold no cell and are left out.
+
+    Args:
+        split (data.ImageSplit): A CLEVR-Hans split.
+        grid (tuple[int, int]): The concept site's grid.
+
+    Returns:
+        list[list[tuple[int, ...]]] | None: Per image its objects' cells; None without a scene file.
+    """
+    objects = load_scene_objects(split)
+    if objects is None:
+        return None
+    shown = region_objects(objects, grid)
+    return [[tuple(cells) for j in range(len(objs)) if (cells := (row == j).nonzero().flatten().tolist())]
+            for row, objs in zip(shown, objects)]
+
+
+def entity_agreement(objects, entities, grid):
+    """How well entities match the scene's objects (to judge a grouping against the oracle).
+
+    Args:
+        objects (list[list[dict]]): From `load_scene_objects`.
+        entities (Sequence[Sequence[tuple[int, ...]]]): Per image its entities.
+        grid (tuple[int, int]): The concept site's grid.
+
+    Returns:
+        dict: ``object_iou``: per visible object the best IoU of its cells with an entity, mean
+        over objects; ``entity_purity``: per entity the share of its cells on its most common object
+        (background counts as one object), mean over entities; ``entities_per_image``.
+    """
+    shown = region_objects(objects, grid).numpy()
+    ious, purity, count = [], [], 0
+    for row, ents in zip(shown, entities):
+        sets = [set(cells) for cells in ents]
+        count += len(sets)
+        for j in set(row.tolist()) - {-1}:
+            obj = set(np.nonzero(row == j)[0].tolist())
+            ious.append(max((len(obj & s) / len(obj | s) for s in sets), default=0.0))
+        for s in sets:
+            purity.append(np.bincount(row[list(s)] + 1).max() / len(s))
+    return dict(object_iou=float(np.mean(ious)) if ious else float("nan"),
+                entity_purity=float(np.mean(purity)) if purity else float("nan"),
+                entities_per_image=count / max(len(entities), 1))
 
 
 def concept_objects(out, objects, grid):

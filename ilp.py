@@ -1,15 +1,17 @@
-"""Stage 3: learn first-order rules over regions with Popper, one program per class.
+"""Stage 3: learn first-order rules over entities with Popper, one program per class.
 
-Each image becomes a set of facts over its *attended* regions (the regions the classifier reads
-most, see `evaluate.attended_regions`) that hold at least one selected concept::
+Each image becomes a set of facts over its *attended* entities (regions of a grid or objects, see
+`entities`) that hold at least one selected concept::
 
-    region(i12, i12_r40).   c507(i12_r40).   adjacent(i12_r40, i12_r41).   above(i12_r40, i12_r73).
+    region(i12, i12_e40).   c507(i12_e40).   adjacent(i12_e40, i12_e41).   above(i12_e40, i12_e73).
 
 For every class, Popper (Cropper & Morel, 2021) learns a program for ``target(I)``
 from the training images the classifier assigns to that class (positives) against the images it
 assigns to the other classes (negatives), e.g.::
 
     target(I) :- region(I, A), c507(A), region(I, B), c12(B), above(A, B).
+
+With objects as entities, the membership predicate is ``object`` instead of ``region``.
 
 The programs are evaluated on test images with a small matcher for this rule language (no
 Prolog needed), so the usual metrics and causal tests apply.
@@ -25,11 +27,10 @@ from pathlib import Path
 
 import torch
 
-from evaluate import attended_concepts, attended_regions
+from entities import BINARY, UNARY
 
 RELATIONS = ("adjacent", "above")  # used by default
-BINARY = ("adjacent", "above", "left")  # relations between two regions
-UNARY = ("left_half", "right_half")  # where a region lies in the image
+MEMBERSHIP = ("region", "object")  # entity-of-image predicates
 
 
 @torch.no_grad()
@@ -51,7 +52,7 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
         indices (list[int]): The images to use, in ``dataset``.
         preds (torch.Tensor): Classifier predictions for all of ``dataset``.
         classes (list[int]): The class indices to explain.
-        candidates (list[int]): Concepts to choose from (e.g. those on in the images' attended regions).
+        candidates (list[int]): Concepts to choose from (e.g. those on in the images' attended entities).
         per_class (int): Concepts selected per class.
         batch_size (int): Images per forward pass.
         device (torch.device, optional): Device; defaults to the classifier's.
@@ -130,103 +131,68 @@ def select_concepts(features, preds, classes, per_class=5):
     return sorted(selected)
 
 
-def image_regions(out, concepts, indices=None):
-    """Per image, its attended regions holding selected concepts: ``{region: set(concepts)}``.
+def write_task(path, scenes, pos, neg, concepts, relations=RELATIONS, kind="region"):
+    """Write a Popper task (``bk.pl``, ``exs.pl``, ``bias.pl``) for one class.
 
     Args:
-        out (dict): `evaluate.encode_dataset` output.
-        concepts (list[int]): Selected concept indices.
-        indices (Iterable[int], optional): Images to describe (default: all).
+        path (Path): Task folder.
+        scenes (dict[str, entities.Scene]): Per example name its scene.
+        pos (list[str]): Positive examples.
+        neg (list[str]): Negative examples.
+        concepts (list[int]): Selected concepts.
+        relations (Sequence[str]): Relations and positions to write (`entities.BINARY` / `UNARY`).
+        kind (str): Membership predicate, ``region`` or ``object``.
 
     Returns:
-        dict[int, dict[int, set[int]]]: Per image index, its regions and their concepts.
+        int: Number of background facts (plus one rule).
     """
-    keep = torch.zeros(out["concepts"].shape[1], dtype=torch.bool)
-    keep[concepts] = True
-    indices = list(range(len(out["patch_idx"]))) if indices is None else list(indices)
-    sub = {key: out[key][indices] for key in ("patch_idx", "patch_val", "attention")}
-    on = (sub["patch_val"] > 0) & keep[sub["patch_idx"].long()] & attended_regions(sub)[..., None]  # [n, R, k]
-    result = {}
-    for n, i in enumerate(indices):
-        regions = defaultdict(set)
-        for r, slot in on[n].nonzero().tolist():
-            regions[r].add(int(sub["patch_idx"][n, r, slot]))
-        result[i] = dict(regions)
-    return result
-
-
-def relation(name, r1, r2, cols):
-    """Whether region ``r1`` stands in relation ``name`` to ``r2``.
-
-    ``adjacent``: neighboring cells (8-neighborhood); ``above``: a higher row; ``left``: a column
-    further left. In CLEVR scenes, "above" also means "behind" (further from the camera).
-    """
-    if name == "neq":
-        return r1 != r2
-    (y1, x1), (y2, x2) = divmod(r1, cols), divmod(r2, cols)
-    if name == "adjacent":
-        return max(abs(y1 - y2), abs(x1 - x2)) == 1
-    return y1 < y2 if name == "above" else x1 < x2  # above / left
-
-
-def position(name, r, cols):
-    """Whether region ``r`` lies in the image half ``name`` (``left_half`` / ``right_half``).
-
-    The middle column of an odd-width grid is in neither half.
-    """
-    center = r % cols + 0.5
-    return center < cols / 2 if name == "left_half" else center > cols / 2
-
-
-def write_task(path, regions, pos, neg, concepts, cols, relations=RELATIONS):
-    """Write a Popper task (``bk.pl``, ``exs.pl``, ``bias.pl``) for one class."""
     path.mkdir(parents=True, exist_ok=True)
     facts = defaultdict(list)
     for i in pos + neg:
-        present = set()
-        for r, cs in regions[i].items():
-            facts["region"].append(f"region({i},{i}_r{r}).")
+        scene, present = scenes[i], set()
+        for e, cs in scene.items():
+            facts[kind].append(f"{kind}({i},{i}_e{e}).")
             present.update(cs)
             for c in cs:
-                facts[f"c{c}"].append(f"c{c}({i}_r{r}).")
+                facts[f"c{c}"].append(f"c{c}({i}_e{e}).")
             for name in relations:
-                if name in UNARY and position(name, r, cols):
-                    facts[name].append(f"{name}({i}_r{r}).")
+                if name in UNARY and scene.position(name, e):
+                    facts[name].append(f"{name}({i}_e{e}).")
         for c in concepts:
             if c not in present:
                 facts[f"absent_c{c}"].append(f"absent_c{c}({i}).")
-        for r1, r2 in itertools.permutations(regions[i], 2):
+        for e1, e2 in itertools.permutations(scene.concepts, 2):
             for name in relations:
-                if name in BINARY and relation(name, r1, r2, cols):
-                    facts[name].append(f"{name}({i}_r{r1},{i}_r{r2}).")
+                if name in BINARY and scene.relation(name, e1, e2):
+                    facts[name].append(f"{name}({i}_e{e1},{i}_e{e2}).")
 
     lines = ["neq(A, B) :- A \\= B."] + [fact for name in sorted(facts) for fact in facts[name]]
     (path / "bk.pl").write_text("\n".join(lines) + "\n")
     (path / "exs.pl").write_text("\n".join([f"pos(target({i}))." for i in pos] + [f"neg(target({i}))." for i in neg]) + "\n")
 
     bias = [
-        "head_pred(target,1).", "body_pred(region,2).",
-        "type(target,(image,)).", "type(region,(image,reg)).",
-        "direction(target,(in,)).", "direction(region,(in,out)).",
-        "body_pred(neq,2).", "type(neq,(reg,reg)).", "direction(neq,(in,in)).",
+        "head_pred(target,1).", f"body_pred({kind},2).",
+        "type(target,(image,)).", f"type({kind},(image,ent)).",
+        "direction(target,(in,)).", f"direction({kind},(in,out)).",
+        "body_pred(neq,2).", "type(neq,(ent,ent)).", "direction(neq,(in,in)).",
         ":- body_literal(R,neq,2,(A,A)).",
         ":- body_literal(R,neq,2,(A,B)), body_literal(R,neq,2,(B,A)).",
     ]
 
     pos_set = set(pos)
-    pos_counts = {c: sum(1 for i in pos_set if any(c in cs for cs in regions[i].values())) for c in concepts}
+    pos_counts = {c: sum(1 for i in pos_set if any(c in cs for cs in scenes[i].concepts.values())) for c in concepts}
     min_pos = max(1, int(0.1 * len(pos)))
     for c in concepts:
         if facts[f"c{c}"] and pos_counts[c] >= min_pos:
-            bias += [f"body_pred(c{c},1).", f"type(c{c},(reg,)).", f"direction(c{c},(in,))."]
+            bias += [f"body_pred(c{c},1).", f"type(c{c},(ent,)).", f"direction(c{c},(in,))."]
         if facts[f"absent_c{c}"] and (len(pos) - pos_counts[c]) >= min_pos:
             bias += [f"body_pred(absent_c{c},1).", f"type(absent_c{c},(image,)).", f"direction(absent_c{c},(in,))."]
 
     for name in relations:
         if facts[name] and name in UNARY:
-            bias += [f"body_pred({name},1).", f"type({name},(reg,)).", f"direction({name},(in,))."]
+            bias += [f"body_pred({name},1).", f"type({name},(ent,)).", f"direction({name},(in,))."]
         elif facts[name]:
-            bias += [f"body_pred({name},2).", f"type({name},(reg,reg)).", f"direction({name},(in,in))."]
+            bias += [f"body_pred({name},2).", f"type({name},(ent,ent)).", f"direction({name},(in,in))."]
 
     # Prune impossible / symmetric hypotheses in Popper's ASP generator
     for name in ("above", "left"):
@@ -271,7 +237,7 @@ def run_popper(path, timeout=120, max_vars=5, max_body=6, max_rules=2):
     Args:
         path (Path): Folder written by `write_task`.
         timeout (int): Seconds Popper may search.
-        max_vars (int): Maximum variables per clause (the image plus regions).
+        max_vars (int): Maximum variables per clause (the image plus entities).
         max_body (int): Maximum body literals per clause.
         max_rules (int): Maximum clauses in the program.
 
@@ -291,49 +257,58 @@ def run_popper(path, timeout=120, max_vars=5, max_body=6, max_rules=2):
     return []
 
 
-def variable_regions(clause, regions, cols):
+def variable_domains(clause, scene):
+    """Per entity variable of a clause, the entities its unary literals (concepts, positions) allow.
+
+    Args:
+        clause (list[tuple[str, tuple[int, ...]]]): Body literals from `run_popper`.
+        scene (entities.Scene): The image.
+
+    Returns:
+        dict[int, list[int]]: Candidate entities per variable (variable index as in the clause).
+    """
     concepts, positions, variables = defaultdict(set), defaultdict(set), set()
     for pred, args in clause:
         if pred.startswith("absent_c"):
             continue  # image-level predicate, checked in clause_assignment
-        if pred == "region":
+        if pred in MEMBERSHIP:
             variables.add(args[1])
-        elif pred in UNARY:
+            continue
+        if pred in UNARY:
             positions[args[0]].add(pred)
         elif len(args) == 1:
             concepts[args[0]].add(int(pred[1:]))
-        variables.update(args if pred != "region" else ())
-    return {v: [r for r, cs in regions.items()
-                if concepts[v] <= cs and all(position(p, r, cols) for p in positions[v])] for v in variables}
+        variables.update(args)
+    return {v: [e for e, cs in scene.items()
+                if concepts[v] <= cs and all(scene.position(p, e) for p in positions[v])] for v in variables}
 
 
-def clause_assignment(clause, regions, cols):
-    """An assignment of regions to a clause's variables that satisfies its body (backtracking).
+def clause_assignment(clause, scene):
+    """An assignment of entities to a clause's variables that satisfies its body (backtracking).
 
     Args:
         clause (list[tuple[str, tuple[int, ...]]]): Body literals from `run_popper`.
-        regions (dict[int, set[int]]): The image's regions and their concepts (`image_regions`).
-        cols (int): Columns of the region grid.
+        scene (entities.Scene): The image's entities and their concepts (`entities.build_scenes`).
 
     Returns:
-        dict[int, int] | None: Region per region variable (variable index as in the clause), or
+        dict[int, int] | None: Entity per entity variable (variable index as in the clause), or
         None if the body does not hold for the image.
     """
-    present = {c for cs in regions.values() for c in cs}
+    present = {c for cs in scene.concepts.values() for c in cs}
     if any(int(pred[8:]) in present for pred, _ in clause if pred.startswith("absent_c")):
         return None
-    domains = variable_regions(clause, regions, cols)
-    binary = [(pred, *args) for pred, args in clause if len(args) == 2 and pred != "region"]
+    domains = variable_domains(clause, scene)
+    binary = [(pred, *args) for pred, args in clause if len(args) == 2 and pred not in MEMBERSHIP]
     order = sorted(domains, key=lambda v: len(domains[v]))
 
     def search(assignment, depth):
-        """Assign regions to the variables from ``order[depth]`` on; True if all relations hold."""
+        """Assign entities to the variables from ``order[depth]`` on; True if all relations hold."""
         if depth == len(order):
             return True
         v = order[depth]
-        for r in domains[v]:
-            assignment[v] = r
-            if all(relation(p, assignment[a], assignment[b], cols) for p, a, b in binary
+        for e in domains[v]:
+            assignment[v] = e
+            if all(scene.relation(p, assignment[a], assignment[b]) for p, a, b in binary
                    if a in assignment and b in assignment) and search(assignment, depth + 1):
                 return True
             del assignment[v]
@@ -343,13 +318,17 @@ def clause_assignment(clause, regions, cols):
     return assignment if search(assignment, 0) else None
 
 
-def program_fires(program, regions, cols):
+def program_fires(program, scene):
     """Index of the first clause of ``program`` that holds for an image, or None."""
-    return next((j for j, clause in enumerate(program) if clause_assignment(clause, regions, cols) is not None), None)
+    return next((j for j, clause in enumerate(program) if clause_assignment(clause, scene) is not None), None)
 
 
-def decide(programs, precision, regions, cols, recall=None):
-    firing = {k: j for k, program in programs.items() if (j := program_fires(program, regions, cols)) is not None}
+def decide(programs, precision, scene, recall=None):
+    """Which program decides an image: ``(class, clause, programs firing)``, or None if none fires.
+
+    If several programs fire, the one most precise on the training images decides (ties: recall).
+    """
+    firing = {k: j for k, program in programs.items() if (j := program_fires(program, scene)) is not None}
     if not firing:
         return None
     score = (lambda k: (precision[k], recall[k])) if recall is not None else precision.get
@@ -371,8 +350,3 @@ def format_program(program, head):
         body = ", ".join(f"{p}({', '.join(names[a] for a in args)})" for p, args in clause)
         lines.append(f"{head}({names[0]}) :- {body}.")
     return lines
-
-
-def concept_features(out, concepts):
-    """``[N, len(concepts)]`` binary: selected concept on in an attended region (for the baseline)."""
-    return attended_concepts(out)[:, concepts]

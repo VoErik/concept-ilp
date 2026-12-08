@@ -6,7 +6,8 @@
    activations (the concept site, see `model.Classifier`) and store compact concept outputs for
    the training and test images.
 3. ``ilp``: select the concepts the classifier relies on, learn a program per class with Popper
-   over the regions the classifier attends to, and evaluate it: fidelity to the classifier, causal
+   over the entities the classifier attends to (grid blocks, its own token segments, or CLEVR
+   objects; see `entities`), and evaluate it: fidelity to the classifier, causal
    tests, the dataset's annotations (CLEVR-Hans rules and confounders), and a
    propositional baseline on the same concepts and examples (see `ilp`).
 4. ``correct`` (optional): fine-tune the classifier so that it no longer relies on concepts flagged
@@ -18,12 +19,12 @@ Usage (settings as ``key=value``, see `config` or ``main.py <stage> -h``)::
 
     uv run main.py classifier dataset=clevr_hans data_root=/path/to/CLEVR-Hans3 out=runs/hans3
     uv run main.py concepts runs/hans3 out=runs/hans3/k8
-    uv run main.py ilp runs/hans3/k8
+    uv run main.py ilp runs/hans3/k8                                 # or entities=tokens out=ilp_tokens
     uv run main.py correct runs/hans3/k8 oracle=true out=runs/hans3_fixed     # or flag=[430,138]
     uv run main.py ilp runs/hans3_fixed/k8
 
 Each stage reads the previous stage's folder and writes its own, with its settings in
-``config.yaml``: ``classifier.safetensors``; ``sae.pt`` and ``outputs.pt``; ``ilp/``; a
+``config.yaml``: ``classifier.safetensors``; ``sae.pt`` and ``outputs.pt``; ``ilp/`` (the ilp stage's ``out``); a
 corrected ``classifier.safetensors`` with its concept run.
 """
 
@@ -52,8 +53,8 @@ import correct
 import ilp
 from config import ClassifierConfig, ConceptConfig, CorrectConfig, ILPConfig
 from data import build_split, load_data
-from evaluate import (attended_concepts, class_accuracy, describe_concepts, encode_dataset, fit_rules,
-                      intervention_test, pool_regions, rule_metrics)
+from entities import BINARY, GROUPINGS, UNARY, build_scenes, grid_entities, scene_features, segment_tokens
+from evaluate import class_accuracy, describe_concepts, encode_dataset, fit_rules, intervention_test, rule_metrics
 from model import Classifier
 
 # dataset modules with their own evaluation of explanations (``evaluate_explanations``)
@@ -99,21 +100,27 @@ def load_concepts(concept_dir, dev=None):
     return cfg, classifier, sae, data, outputs
 
 
-def load_ilp(concept_dir):
+def load_ilp(concept_dir, name="ilp"):
     """Load the ``ilp`` stage's results.
 
+    Args:
+        concept_dir (str): The concept run.
+        name (str): The ilp run's subfolder (its ``out`` setting).
+
     Returns:
-        tuple[dict, dict]: The saved programs (``members``, ``concepts``, ``precision`` and
-        ``programs`` keyed by class index, each a list of clauses of ``(predicate, args)``
-        literals; ``descriptions`` keyed by concept) and the metrics.
+        tuple[dict, dict]: The saved programs (``members``, ``concepts``, ``entities`` and
+        ``kind``, ``cover`` and ``mass`` (see `entities.build_scenes`), ``precision`` and ``programs`` keyed by class index, each a list of
+        clauses of ``(predicate, args)`` literals; ``descriptions`` keyed by concept;
+        ``entity_cells``: per split and image its entities) and the metrics.
     """
-    folder = Path(concept_dir) / "ilp"
+    folder = Path(concept_dir) / name
     saved = json.loads((folder / "programs.json").read_text())
     saved["programs"] = {int(k): [[(p, tuple(a)) for p, a in clause] for clause in program]
                          for k, program in saved["programs"].items()}
     saved["precision"] = {int(k): v for k, v in saved["precision"].items()}
     saved["recall"] = {int(k): v for k, v in saved["recall"].items()}
     saved["descriptions"] = {int(k): v for k, v in saved["descriptions"].items()}
+    saved["entity_cells"] = torch.load(folder / "entities.pt")
     return saved, json.loads((folder / "metrics.json").read_text())
 
 
@@ -223,38 +230,72 @@ def training_views(concept_dir, views, classifier, sae, data, dev):
     return out
 
 
+def make_entities(cfg, split, out, classifier=None, data=None, dev=None):
+    """Per image of a split its entities (cell sets of the concept grid), as set by an ``ilp`` config.
+
+    Args:
+        cfg (ILPConfig): ``entities``, ``pool``, ``scale`` and ``min_size``.
+        split (str): ``"train"`` or ``"test"``.
+        out (dict): The split's concept outputs (for the grid and the image count).
+        classifier (Classifier, optional): Needed for ``tokens``.
+        data (data.Data, optional): Needed for ``tokens`` and ``scene``.
+        dev (torch.device, optional): Device for ``tokens``.
+
+    Returns:
+        list[list[tuple[int, ...]]]: Per image its entities.
+    """
+    grid, n = tuple(out["grid"]), len(out["patch_idx"])
+    if cfg.entities == "grid":
+        return [grid_entities(grid, cfg.pool)] * n
+    if cfg.entities == "tokens":
+        return segment_tokens(classifier, data.loader(split), dev, cfg.scale, cfg.min_size)
+    if cfg.entities == "scene":
+        if data.name != "clevr_hans" or (ents := clevr.scene_entities(getattr(data, split), grid)) is None:
+            raise SystemExit(f"entities=scene needs CLEVR-Hans with the {split} split's scene file")
+        return ents
+    raise SystemExit(f"unknown entities {cfg.entities!r}; expected one of {list(GROUPINGS)}")
+
+
 def learn_ilp(cfg):
-    """Stage 3: learn first-order rules over regions with Popper, one program per class.
+    """Stage 3: learn first-order rules over entities with Popper, one program per class.
 
     Works within the classifier's decisions: the training images are the examples (positives: the
     images it assigns to the class; negatives: the others; plus ``views`` augmented views of
     them, labeled by the classifier's prediction on each view), and the programs are evaluated
     against its decisions on the test images. Concepts are selected per
     class by their causal effect on the classifier (default) or by frequency. The propositional
-    baseline (the rule layer on the same concepts, "on in an attended region", with as many rules
+    baseline (the rule layer on the same concepts, "on in an attended entity", with as many rules
     per class as the programs may have clauses) is fit to the same examples.
 
-    Regions are blocks of ``pool`` x ``pool`` cells of the concept site's grid, and each
-    class's Popper task gets at most ``max_examples`` examples (a random sample, at most half of
-    them positives): Popper's runtime grows about linearly with the number of facts, and the
-    relations between regions grow with the square of the regions per image.
+    Entities are blocks of ``pool`` x ``pool`` cells of the concept site's grid (``grid``),
+    segments of the classifier's tokens (``tokens``) or the scene files' objects (``scene``), see
+    `entities`. Each class's Popper task gets at most ``max_examples`` examples (a random sample,
+    at most half of them positives): Popper's runtime grows about linearly with the number of
+    facts, and the relations between entities grow with the square of the entities per image.
     """
-    bad = [r for r in cfg.relations if r not in ilp.BINARY + ilp.UNARY]
+    bad = [r for r in cfg.relations if r not in BINARY + UNARY]
     if bad:
-        raise SystemExit(f"unknown relations {bad}; expected some of {ilp.BINARY + ilp.UNARY}")
+        raise SystemExit(f"unknown relations {bad}; expected some of {BINARY + UNARY}")
+    if cfg.entities not in GROUPINGS:
+        raise SystemExit(f"unknown entities {cfg.entities!r}; expected one of {list(GROUPINGS)}")
     _, classifier, sae, data, outputs = load_concepts(cfg.concepts)
     dev = next(classifier.parameters()).device
     test_loader = data.loader("test")
     out_train, out_test = outputs["train"], outputs["test"]
-    # regions for the programs (and the baseline): pooled cells; dataset evaluations use the full grid
-    ilp_train, ilp_test = pool_regions(out_train, cfg.pool), pool_regions(out_test, cfg.pool)
+    kind = GROUPINGS[cfg.entities]
+    ents = {split: make_entities(cfg, split, outputs[split], classifier, data, dev) for split in ("train", "test")}
     classes = data.classes
     members = list(range(len(classes)))
     train_preds, test_preds = out_train["logits"].argmax(-1), out_test["logits"].argmax(-1)
     tr, te = list(range(len(train_preds))), list(range(len(test_preds)))
+    mass = cfg.attended if cfg.attended is not None else (0.5 if cfg.entities == "grid" else 1.0)
+    scene_args = dict(cover=cfg.cover, mass=mass)
 
-    # Concepts: those the classifier relies on per class (causal), or the most class-specific ones
-    attended = attended_concepts(ilp_train)[tr]
+    # Concepts: those the classifier relies on per class (causal), or the most class-specific ones, from
+    # the concepts on in attended cells: a property of the classifier, the same for every grouping
+    m = out_test["concepts"].shape[1]
+    cells = [grid_entities(tuple(out_train["grid"]), 1)] * len(tr)
+    attended = scene_features(build_scenes(out_train, cells, None, tr), range(m), len(tr))
     if cfg.selection == "causal":
         candidates = (attended.mean(0) >= cfg.min_share).nonzero().flatten().tolist()
         concepts, scores = ilp.causal_concepts(classifier, sae, data.view("train"), tr, train_preds, members,
@@ -265,28 +306,34 @@ def learn_ilp(cfg):
     else:
         concepts, scores = ilp.select_concepts(attended, train_preds[tr], members, cfg.concepts_per_class), {}
 
-    # Examples: the eval view of each training image, plus augmented views
+    # Examples: the eval view of each training image, plus augmented views (grid entities only:
+    # other entities would have to be found again on every view)
     views = cfg.views
     if views and not data.augmented:
         print("the dataset has no training augmentation, so augmented views would repeat the images: views=0")
         views = 0
+    if views and cfg.entities != "grid":
+        print(f"augmented views need grid entities (entities={cfg.entities}): views=0")
+        views = 0
     out_aug = training_views(cfg.concepts, views, classifier, sae, data, dev)
-    out_aug = pool_regions(out_aug, cfg.pool) if out_aug is not None else None
     n_train = len(train_preds)
     aug = []
     if out_aug is not None:
         aug_preds = out_aug["logits"].argmax(-1)
         aug = [v * n_train + i for v in range(views) for i in tr]
+        aug_scenes = build_scenes(out_aug, make_entities(cfg, "train", out_aug), concepts, aug, **scene_args)
     names = {f"i{i}": (i, int(train_preds[i])) for i in tr} | {f"a{j}": (j, int(aug_preds[j])) for j in aug}
-    regions = {f"i{i}": r for i, r in ilp.image_regions(ilp_train, concepts, tr).items()}
+    scenes = {f"i{i}": s for i, s in build_scenes(out_train, ents["train"], concepts, tr, **scene_args).items()}
     if aug:
-        regions |= {f"a{j}": r for j, r in ilp.image_regions(out_aug, concepts, aug).items()}
-    regions_test = ilp.image_regions(ilp_test, concepts, te)
-    cols = ilp_train["grid"][1]
+        scenes |= {f"a{j}": s for j, s in aug_scenes.items()}
+    scenes_test = build_scenes(out_test, ents["test"], concepts, te, **scene_args)
+    per_image = sum(len(scenes[f"i{i}"].cells) for i in tr) / max(len(tr), 1)
     print(f"{len(members)} classes, {len(tr)} training images (+{len(aug)} augmented views) / {len(te)} test images, "
-          f"{len(concepts)} concepts ({cfg.selection})")
-    out_dir = Path(cfg.concepts) / "ilp"
+          f"{len(concepts)} concepts ({cfg.selection}); entities: {cfg.entities}, {per_image:.1f} per training image "
+          f"(attended, holding a selected concept)")
+    out_dir = Path(cfg.concepts) / cfg.out
     save_yaml(cfg, out_dir / "config.yaml")
+    torch.save(ents, out_dir / "entities.pt")
     slug = lambda name: "".join(ch if ch.isalnum() else "_" for ch in name.lower())
 
     tasks, rng = {}, random.Random(0)
@@ -296,26 +343,25 @@ def learn_ilp(cfg):
         pos = rng.sample(pos, min(len(pos), cfg.max_examples // 2))
         neg = rng.sample(neg, min(len(neg), cfg.max_examples - len(pos)))
         tasks[k] = out_dir / "tasks" / slug(classes[k])
-        facts = ilp.write_task(tasks[k], regions, pos, neg, concepts, cols, cfg.relations)
+        facts = ilp.write_task(tasks[k], scenes, pos, neg, concepts, cfg.relations, kind)
         print(f"{classes[k]}: Popper task with {len(pos)} positives, {len(neg)} negatives, {facts} facts")
     run = lambda k: ilp.run_popper(tasks[k], cfg.timeout, cfg.max_vars, cfg.max_body, cfg.max_rules)
     with ThreadPoolExecutor(cfg.jobs) as pool:  # each task runs in its own process
         programs = dict(zip(members, pool.map(run, members)))
     precision, recall, lines = {}, {}, []
     for k in members:
-        fires = [i for i in tr if ilp.program_fires(programs[k], regions[f"i{i}"], cols) is not None]
+        fires = [i for i in tr if ilp.program_fires(programs[k], scenes[f"i{i}"]) is not None]
         precision[k] = sum(int(train_preds[i] == k) for i in fires) / max(len(fires), 1)
         recall[k] = sum(int(train_preds[i] == k) for i in fires) / max(sum(int(train_preds[i] == k) for i in tr), 1)
         lines += ilp.format_program(programs[k], slug(classes[k]))
         print(f"{classes[k]}: {len(programs[k])} clauses, training precision {precision[k]:.2f}, recall {recall[k]:.2f}")
 
     # Evaluate on the test images
-    m = out_test["concepts"].shape[1]
     image_concepts = torch.zeros(len(test_preds), m, dtype=torch.bool)
     selected = torch.zeros(len(test_preds), dtype=torch.bool)
     covered = agree = n_firing = 0
     for i in te:
-        decision = ilp.decide(programs, precision, regions_test[i], cols, recall)
+        decision = ilp.decide(programs, precision, scenes_test[i], recall)
         if decision is None:
             continue
         pred, clause, n_fire = decision
@@ -327,8 +373,9 @@ def learn_ilp(cfg):
             image_concepts[i, ilp.program_concepts({pred: [programs[pred][clause]]})[pred]] = True
     n = len(te)
     lengths = [len(c) for prog in programs.values() for c in prog]
-    metrics = dict(classes=len(members), concepts=len(concepts), selection=cfg.selection,
-                   training_examples=len(names), test_images=n, grid=list(ilp_test["grid"]),
+    metrics = dict(classes=len(members), concepts=len(concepts), selection=cfg.selection, entities=cfg.entities,
+                   training_examples=len(names), test_images=n, grid=list(out_test["grid"]),
+                   entities_per_image=sum(len(s.cells) for s in scenes_test.values()) / max(n, 1),
                    # how well the classifier itself does (context for explaining it)
                    classifier_accuracy=(test_preds == out_test["labels"]).float().mean().item(),
                    ilp_fidelity=agree / max(n, 1), ilp_coverage=covered / max(n, 1),
@@ -340,10 +387,11 @@ def learn_ilp(cfg):
     # Baseline: the propositional rule layer on the same concepts and examples
     local = {k: j for j, k in enumerate(members)}
     to_local = lambda preds, idx: torch.tensor([local[int(preds[i])] for i in idx])
-    f_train, f_test = ilp.concept_features(ilp_train, concepts), ilp.concept_features(ilp_test, concepts)
+    f_train = scene_features({i: scenes[f"i{i}"] for i in tr}, concepts, len(tr))
+    f_test = scene_features(scenes_test, concepts, len(te))
     fit_x, fit_y = f_train[tr], to_local(train_preds, tr)
     if aug:
-        fit_x = torch.cat([fit_x, ilp.concept_features(out_aug, concepts)[aug]])
+        fit_x = torch.cat([fit_x, scene_features(aug_scenes, concepts, len(out_aug["logits"]))[aug]])
         fit_y = torch.cat([fit_y, to_local(aug_preds, aug)])
     rules = fit_rules(fit_x, fit_y, len(members), cfg.sparsity, cfg.steps, rules_per_class=cfg.max_rules, device=dev)
     metrics |= {f"propositional_{k}": v for k, v in rule_metrics(rules, f_test[te], to_local(test_preds, te)).items()}
@@ -361,7 +409,8 @@ def learn_ilp(cfg):
     metrics |= {f"class_accuracy_{split}": class_accuracy(out, classes)
                 for split, out in [("train", out_train), ("test", out_test)]}
 
-    # Dataset-specific: what concepts fire on (CLEVR objects), the true class rules (CLEVR-Hans)
+    # Dataset-specific: what concepts fire on (CLEVR objects), the true class rules (CLEVR-Hans),
+    # how well the entities match the objects
     descriptions = describe_concepts(out_test, classes)
     if (module := DATASET_MODULES.get(data.name)) is not None:
         per_rule = rule_masks.view(len(members), cfg.max_rules, -1).any(1)
@@ -371,6 +420,12 @@ def learn_ilp(cfg):
         _, base_m = module.evaluate_explanations(data, out_test, base_class_concepts)
         descriptions = module_descriptions or descriptions
         metrics |= {f"ilp_{k}": v for k, v in ilp_m.items()} | {f"propositional_{k}": v for k, v in base_m.items()}
+        if module is clevr and (objects := clevr.load_scene_objects(data.test)) is not None:
+            all_entities = clevr.entity_agreement(objects, ents["test"], out_test["grid"])
+            used_entities = clevr.entity_agreement(
+                objects, [[scenes_test[i].cells[e] for e in scenes_test[i].cells] for i in te], out_test["grid"])
+            metrics |= {f"clevr_entities_{k}": v for k, v in all_entities.items()}
+            metrics |= {f"clevr_attended_entities_{k}": v for k, v in used_entities.items() if k != "object_iou"}
     used = sorted({c for cs in ilp.program_concepts(programs).values() for c in cs})
     lines += [""] + [f"% c{c}: {descriptions[c]}" for c in used]
 
@@ -378,7 +433,8 @@ def learn_ilp(cfg):
         print(f"{key:36} {value:.4f}" if isinstance(value, float) else f"{key:36} {value}")
     (out_dir / "programs.pl").write_text("\n".join(lines) + "\n")
     (out_dir / "programs.json").write_text(json.dumps(
-        {"members": members, "concepts": concepts, "pool": cfg.pool, "precision": precision, "recall": recall, "programs": programs,
+        {"members": members, "concepts": concepts, "entities": cfg.entities, "kind": kind, "cover": cfg.cover, "mass": mass,
+         "precision": precision, "recall": recall, "programs": programs,
          "descriptions": {c: descriptions[c] for c in used}}))
     selection = {classes[k]: ranked for k, ranked in scores.items()}
     (out_dir / "metrics.json").write_text(json.dumps(metrics | {"concept_ids": concepts, "causal_scores": selection},
@@ -404,7 +460,7 @@ def correct_classifier(cfg):
     if cfg.oracle:
         if data.name != "clevr_hans" or len(classes) not in clevr.CONFOUNDERS:
             raise SystemExit("oracle needs CLEVR-Hans3 or -Hans7 (all classes)")
-        saved, _ = load_ilp(cfg.concepts)  # the explanation the simulated user looks at
+        saved, _ = load_ilp(cfg.concepts, cfg.explanation)  # the explanation the simulated user looks at
         objects = clevr.load_scene_objects(data.train)
         if objects is None:
             raise SystemExit("oracle needs the training split's scene file")
