@@ -13,7 +13,7 @@ dependencies = [
     # models, data loading, optimizers, checkpoints, configs and the SAE; uv.lock pins the commit
     # (`uv lock --upgrade-package toolbox` to update). While developing both, use a local checkout:
     # `uv add --editable ../toolbox`.
-    "toolbox[vision] @ git+https://github.com/VoErik/toolbox.git@claude/sae-spatial-tokens-1796740214",
+    "toolbox[vision] @ git+https://github.com/VoErik/toolbox.git@main",
     "torch>=2.15.0",
 ]
 

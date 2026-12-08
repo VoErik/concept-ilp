@@ -414,7 +414,7 @@ requires-dist = [
     { name = "pillow" },
     { name = "pyyaml" },
     { name = "timm", specifier = ">=1.0.31" },
-    { name = "toolbox", extras = ["vision"], git = "https://github.com/VoErik/toolbox.git?rev=claude%2Fsae-spatial-tokens-1796740214" },
+    { name = "toolbox", extras = ["vision"], git = "https://github.com/VoErik/toolbox.git?rev=main" },
     { name = "torch", specifier = ">=2.15.0" },
 ]
 
@@ -2425,7 +2425,7 @@ wheels = [
 [[package]]
 name = "toolbox"
 version = "0.1.0"
-source = { git = "https://github.com/VoErik/toolbox.git?rev=claude%2Fsae-spatial-tokens-1796740214#4c1700c1ef8b457a9a55c6d5cd2574db5872ab51" }
+source = { git = "https://github.com/VoErik/toolbox.git?rev=main#b43a1e104bfb09f0ef59d13d877b1968419f031a" }
 dependencies = [
     { name = "numpy" },
     { name = "pyyaml" },
