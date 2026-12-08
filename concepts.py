@@ -13,6 +13,7 @@ a concept; concepts never see labels.
 """
 
 import contextlib
+import itertools
 import re
 
 import torch
@@ -332,6 +333,128 @@ def gradient_concepts(grads, i=0, top=20):
     both = sorted((c for c in pointed if on[c]), key=lambda c: -attribution[c].item())
     return {"active": active, "gradient": pointed, "both": both, "strength": strength,
             "total_gradient": total_gradient, "attribution": attribution}
+
+
+def colocated_groups(out, concepts, threshold=0.5):
+    """Group concepts that fire on the same patches: versions of one concept, or parts of one object.
+
+    Two concepts are linked if, in the images where both are on, their patches overlap by at least
+    ``threshold`` on average (overlap coefficient: shared patches over the smaller concept's
+    patches); groups are the connected components. Concepts on different objects end up in
+    different groups, so a group can be removed as a whole (see `group_ablation`).
+
+    Args:
+        out (dict): `encode_dataset` output.
+        concepts (Sequence[int]): Concepts to group.
+        threshold (float): Overlap at which two concepts are linked.
+
+    Returns:
+        tuple: ``(groups, overlap)``: the groups (lists of concepts, ordered by their first concept
+        in ``concepts``) and the ``[m, m]`` mean overlap of the concepts.
+    """
+    concepts = list(concepts)
+    on = out["patch_val"] > 0
+    masks = [((out["patch_idx"] == c) & on).any(-1) for c in concepts]
+    sizes = [mask.sum(1) for mask in masks]
+    m = len(concepts)
+    overlap = torch.eye(m)
+    for a, b in itertools.combinations(range(m), 2):
+        smaller = torch.minimum(sizes[a], sizes[b]).float()
+        both = smaller > 0
+        if both.any():
+            shared = (masks[a] & masks[b]).sum(1).float()
+            overlap[a, b] = overlap[b, a] = (shared[both] / smaller[both]).mean()
+    parent = list(range(m))
+
+    def root(i):
+        while parent[i] != i:
+            i = parent[i]
+        return i
+
+    for a, b in itertools.combinations(range(m), 2):
+        if overlap[a, b] >= threshold:
+            parent[root(b)] = root(a)
+    groups = {}
+    for i in range(m):
+        groups.setdefault(root(i), []).append(concepts[i])
+    return list(groups.values()), overlap
+
+
+def _replace_tokens(model, activation, tokens):
+    """Put ``[B, R, D]`` patch tokens back into an activation shaped like ``activation`` (inverse of
+    `toolbox.torch.VisionModel.spatial_tokens`; prefix tokens are kept)."""
+    if activation.dim() == 3:
+        return torch.cat([activation[:, :activation.shape[1] - tokens.shape[1]], tokens], 1)
+    if getattr(model.model, "output_fmt", "NCHW") == "NHWC":
+        return tokens.reshape(activation.shape)
+    b, d, h, w = activation.shape
+    return tokens.reshape(b, h, w, d).permute(0, 3, 1, 2)
+
+
+@torch.no_grad()
+def ablate_concepts(model, sae, x, layer, concepts):
+    """The class probabilities with ``concepts`` removed from every patch at the concept site.
+
+    Each patch token loses the concepts' part of its SAE reconstruction (``z[c] * W_dec[c]``); the
+    rest of the token, including what the SAE does not reconstruct, stays, and so do the class and
+    register tokens.
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
+        layer (str): The concept site.
+        concepts (Sequence[int]): Concepts to remove; none gives the unchanged probabilities.
+
+    Returns:
+        torch.Tensor: ``[B, classes]`` probabilities.
+    """
+    model.eval()
+    sae.eval()
+    x = x.to(next(model.parameters()).device)
+    index = torch.as_tensor(list(concepts), dtype=torch.long, device=x.device)
+
+    def edit(activation):
+        tokens, _ = model.spatial_tokens(activation)
+        removed = sae.encode(tokens)[..., index] @ sae.W_dec[index]
+        return _replace_tokens(model, activation, tokens - removed)
+
+    with model.intervene({layer: edit} if len(index) else {}):
+        return model(x).softmax(-1)
+
+
+def group_ablation(model, sae, images, layer, groups, target, batch_size=32):
+    """Remove groups of concepts alone, in pairs and all together, and measure a class's probability.
+
+    If removing any single group breaks the prediction, the class needs all groups (a conjunction);
+    if only removing several together does, they are alternatives. Removing whole groups rather than
+    single concepts keeps redundant versions of a concept from standing in for each other.
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        images (torch.Tensor): ``[n, 3, H, W]`` normalized images, e.g. those predicted as ``target``.
+        layer (str): The concept site.
+        groups (list[list[int]]): Concept groups, e.g. from `colocated_groups`.
+        target (int): The class.
+        batch_size (int): Images per forward pass.
+
+    Returns:
+        list[dict]: Per removal (nothing first, then each group, each pair, and all groups if
+        there are more than two): ``groups`` (tuple of group indices), ``probability`` ``[classes]``
+        (mean over the images) and ``kept`` (share of the images still predicted as ``target``).
+    """
+    m = len(groups)
+    removals = [()] + [(g,) for g in range(m)] + list(itertools.combinations(range(m), 2))
+    removals += [tuple(range(m))] if m > 2 else []
+    results = []
+    for removal in removals:
+        concepts = [c for g in removal for c in groups[g]]
+        probs = torch.cat([ablate_concepts(model, sae, images[i:i + batch_size], layer, concepts).cpu()
+                           for i in range(0, len(images), batch_size)])
+        results.append({"groups": removal, "probability": probs.mean(0),
+                        "kept": (probs.argmax(-1) == target).float().mean().item()})
+    return results
 
 
 def class_accuracy(out, class_names):

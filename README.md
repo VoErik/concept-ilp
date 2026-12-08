@@ -22,7 +22,8 @@ classifier symbolically; how concepts become rules is left open.
    active concepts, the active concepts the gradient of the predicted class points to
    (`concepts.concept_gradients`, gradient x activation per concept), each concept on the images where it fires
    most strongly, where concepts live (spread, token norm, the class token's attention; the class and register
-   tokens), which concepts the classifier uses (`concepts.concept_use`), and on CLEVR-Hans what
+   tokens), which concepts the classifier uses (`concepts.concept_use`), the form of its rules (removing
+   groups of co-located concepts, `concepts.colocated_groups` and `concepts.group_ablation`), and on CLEVR-Hans what
    the concepts fire on (object attributes from the scene files).
 
 ```bash
