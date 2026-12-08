@@ -526,7 +526,6 @@ dependencies = [
     { name = "timm" },
     { name = "toolbox", extra = ["vision"] },
     { name = "torch" },
-    { name = "torchvision" },
 ]
 
 [package.optional-dependencies]
@@ -549,7 +548,6 @@ requires-dist = [
     { name = "timm", specifier = ">=1.0.31" },
     { name = "toolbox", extras = ["vision"], git = "https://github.com/VoErik/toolbox.git?rev=main" },
     { name = "torch", specifier = ">=2.15.0" },
-    { name = "torchvision" },
 ]
 provides-extras = ["ilp"]
 

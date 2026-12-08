@@ -5,8 +5,8 @@
   concepts on there.
 * `fit_rules`, `rule_metrics`: the propositional baseline (conjunctions of concepts per class).
 * `remove_concepts`, `intervention_test`: does an explanation name what the classifier uses?
-* `describe_concepts`, `class_accuracy`: dataset-independent descriptions; the dataset modules
-  (`cub`, `clevr`) add their own.
+* `describe_concepts`, `class_accuracy`: dataset-independent descriptions; dataset modules (e.g.
+  `clevr`) add their own.
 """
 
 import torch
@@ -311,8 +311,8 @@ def describe_concepts(out, class_names, top=2):
     """A short, factual description of every concept: the classes it fires on.
 
     Gives the share of the concept's test images per class for its ``top`` classes, e.g.
-    ``"Blue Jay 80%, Cardinal 10%"``. Dataset modules add where a concept fires (`cub`) or
-    describe it by the objects it fires on (`clevr`).
+    ``"class 0 80%, class 2 10%"``. Dataset modules can describe it better, e.g. by the objects it
+    fires on (`clevr`).
 
     Args:
         out (dict): `encode_dataset` output on the test images.

@@ -1,13 +1,13 @@
-"""Stage 3: learn first-order rules over regions with Popper, for a group of classes.
+"""Stage 3: learn first-order rules over regions with Popper, one program per class.
 
 Each image becomes a set of facts over its *attended* regions (the regions the classifier reads
 most, see `evaluate.attended_regions`) that hold at least one selected concept::
 
     region(i12, i12_r40).   c507(i12_r40).   adjacent(i12_r40, i12_r41).   above(i12_r40, i12_r73).
 
-For every class of the group, Popper (Cropper & Morel, 2021) learns a program for ``target(I)``
-from the training images the classifier assigns to that class (positives) against the other
-images of the group (negatives), e.g.::
+For every class, Popper (Cropper & Morel, 2021) learns a program for ``target(I)``
+from the training images the classifier assigns to that class (positives) against the images it
+assigns to the other classes (negatives), e.g.::
 
     target(I) :- region(I, A), c507(A), region(I, B), c12(B), above(A, B).
 
@@ -35,7 +35,7 @@ UNARY = ("left_half", "right_half")  # where a region lies in the image
 @torch.no_grad()
 def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidates, per_class=5, batch_size=64,
                     device=None):
-    """Concepts the classifier relies on for each class of a group, selected jointly by removing them.
+    """Concepts the classifier relies on for each class, selected jointly by removing them.
 
     Removing a concept means subtracting its SAE contribution from the concept-site activations
     wherever it is on, then running the rest of the classifier. Per class k, concepts are chosen
@@ -48,10 +48,10 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
         classifier (Classifier): The model being explained.
         sae (SparseAutoencoder): The SAE that defines the concepts.
         dataset (data.EvalView): Training images with the eval transform.
-        indices (list[int]): The group's images in ``dataset``.
+        indices (list[int]): The images to use, in ``dataset``.
         preds (torch.Tensor): Classifier predictions for all of ``dataset``.
-        classes (list[int]): The group's class indices.
-        candidates (list[int]): Concepts to choose from (e.g. those on in the group's attended regions).
+        classes (list[int]): The class indices to explain.
+        candidates (list[int]): Concepts to choose from (e.g. those on in the images' attended regions).
         per_class (int): Concepts selected per class.
         batch_size (int): Images per forward pass.
         device (torch.device, optional): Device; defaults to the classifier's.
@@ -107,15 +107,15 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
 
 
 def select_concepts(features, preds, classes, per_class=5):
-    """Concepts that best tell the classes of a group apart (by frequency, not by the classifier).
+    """Concepts that best tell the classes apart (by frequency, not by the classifier).
 
     For every class, the concepts whose frequency in the class's images most exceeds their
-    frequency in the group's other images.
+    frequency in the other classes' images.
 
     Args:
-        features (torch.Tensor): ``[N, n_concepts]`` binary concept features of the group's images.
+        features (torch.Tensor): ``[N, n_concepts]`` binary concept features of the images.
         preds (torch.Tensor): ``[N]`` classifier predictions (all within ``classes``).
-        classes (list[int]): The group's class indices.
+        classes (list[int]): The class indices to explain.
         per_class (int): Concepts selected per class.
 
     Returns:
@@ -373,6 +373,6 @@ def format_program(program, head):
     return lines
 
 
-def group_features(out, concepts):
+def concept_features(out, concepts):
     """``[N, len(concepts)]`` binary: selected concept on in an attended region (for the baseline)."""
     return attended_concepts(out)[:, concepts]
