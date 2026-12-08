@@ -26,23 +26,26 @@ from data import ImageSplit, register_dataset
 ATTRIBUTES = ("size", "color", "material", "shape")
 
 
-def clevr_hans_dataset(root, train):
+def clevr_hans_dataset(root, split):
     """CLEVR-Hans3 / CLEVR-Hans7 as unpacked from the official archives.
 
-    Images are ``<root>/<train|test>/images/CLEVR_Hans_classid_<k>_<index>.png``; the label is the
-    ``classid`` in the file name. The validation split (confounded like training) is not used.
+    Images are ``<root>/<train|val|test>/images/CLEVR_Hans_classid_<k>_<index>.png``; the label is
+    the ``classid`` in the file name. The validation split is confounded like the training split.
 
     Args:
         root (str | Path): The ``CLEVR-Hans3`` or ``CLEVR-Hans7`` folder.
-        train (bool): Training split if True, test split otherwise.
+        split (str): ``"train"``, ``"val"`` or ``"test"``.
 
     Returns:
-        ImageSplit: The split, with classes named ``"class 0"``, ``"class 1"``, ...
+        ImageSplit | None: The split, with classes named ``"class 0"``, ``"class 1"``, ...; None for
+        a missing ``val`` folder.
     """
-    split = Path(root) / ("train" if train else "test")
-    files = sorted((split / "images").glob("*.png")) or sorted(split.rglob("*.png"))
+    folder = Path(root) / split
+    files = sorted((folder / "images").glob("*.png")) or sorted(folder.rglob("*.png"))
     if not files:
-        raise FileNotFoundError(f"no CLEVR-Hans images in {split}")
+        if split == "val":
+            return None
+        raise FileNotFoundError(f"no CLEVR-Hans images in {folder}")
     labels = [int(re.search(r"classid_(\d+)", f.name).group(1)) for f in files]
     return ImageSplit(files, labels, [f"class {k}" for k in range(max(labels) + 1)], root)
 

@@ -46,7 +46,9 @@ def register_dataset(name, build, root=None, transforms=None):
 
     Args:
         name (str): Dataset name, as used in the configs.
-        build (callable): ``build(root, train)`` returns the split as an `ImageSplit`.
+        build (callable): ``build(root, split)`` returns the split (``"train"``, ``"val"`` or
+            ``"test"``) as an `ImageSplit`, or None if the dataset has no such split (only ``"val"``
+            may be missing).
         root (str, optional): Default data folder.
         transforms (callable, optional): ``transforms(cfg)`` returns ``(train_transform,
             eval_transform)`` from a timm data config; defaults to the model's timm transforms.
@@ -54,12 +56,21 @@ def register_dataset(name, build, root=None, transforms=None):
     DATASETS.add(name, DatasetSpec(build, root, transforms))
 
 
-def folder_dataset(root, train):
-    """A dataset stored as ``<root>/<train|test>/<class>/<image>`` (``val`` if there is no ``test``)."""
+def folder_dataset(root, split):
+    """A dataset stored as ``<root>/<train|val|test>/<class>/<image>``.
+
+    Without a ``test`` folder, ``val`` is the test split and there is no validation split.
+    """
     if root is None:
         raise ValueError("the folder dataset needs data_root")
     root = Path(root)
-    source = ImageFolderSource(root / ("train" if train else ("test" if (root / "test").exists() else "val")))
+    if split != "train" and not (root / "test").exists():
+        if split == "val":
+            return None
+        split = "val"
+    if split == "val" and not (root / "val").exists():
+        return None
+    source = ImageFolderSource(root / split)
     return ImageSplit(source.paths, source.labels, source.classes, root)
 
 
@@ -96,6 +107,8 @@ class Data:
         name (str): Registered dataset name.
         train (ImageSplit): Training split.
         test (ImageSplit): Test split.
+        val (ImageSplit | None): Validation split, if the dataset has one (on CLEVR-Hans,
+            confounded like the training split).
         train_transform (callable): Transform with augmentation (the eval transform if the dataset
             has none, e.g. CLEVR-Hans).
         eval_transform (callable): Transform for evaluation.
@@ -114,6 +127,7 @@ class Data:
     std: tuple
     batch_size: int = 64
     num_workers: int = 4
+    val: ImageSplit | None = None
 
     @property
     def classes(self):
@@ -129,7 +143,7 @@ class Data:
         """A toolbox loader over a split; batches are dicts with ``image``, ``label`` and ``path``.
 
         Args:
-            split (str): ``"train"`` or ``"test"``.
+            split (str): ``"train"``, ``"val"`` or ``"test"``.
             augment (bool): Use the training transform (augmentation); else the eval transform.
             shuffle (bool): Shuffle (seeded by ``seed``); unshuffled loaders keep dataset order.
             drop_last (bool): Drop the last incomplete batch.
@@ -149,11 +163,12 @@ class Data:
         return torch.stack([view[int(i)][0] for i in indices])
 
 
-def build_split(name, train, root=None, classes=None):
-    """Build a split of a registered dataset, optionally restricted to ``classes`` (names, in this order)."""
+def build_split(name, split, root=None, classes=None):
+    """Build a split (``"train"``, ``"val"`` or ``"test"``) of a registered dataset, optionally
+    restricted to ``classes`` (names, in this order); None if the dataset has no such split."""
     spec = DATASETS.get(name)
-    split = spec.build(root or spec.root, train)
-    return split.select(classes) if classes else split
+    built = spec.build(root or spec.root, split)
+    return built.select(classes) if classes and built is not None else built
 
 
 def load_data(name, model, root=None, classes=None, batch_size=64, num_workers=4):
@@ -169,7 +184,7 @@ def load_data(name, model, root=None, classes=None, batch_size=64, num_workers=4
         num_workers (int): Loader worker processes.
 
     Returns:
-        Data: Both splits with their transforms.
+        Data: The splits with their transforms.
     """
     cfg = model.data_config()
     spec = DATASETS.get(name)
@@ -177,5 +192,6 @@ def load_data(name, model, root=None, classes=None, batch_size=64, num_workers=4
         train_tf, eval_tf = spec.transforms(cfg)
     else:
         train_tf, eval_tf = model.get_transform(is_training=True), model.get_transform()
-    return Data(name, build_split(name, True, root, classes), build_split(name, False, root, classes), train_tf,
-                eval_tf, tuple(cfg["mean"]), tuple(cfg["std"]), batch_size, num_workers)
+    return Data(name, build_split(name, "train", root, classes), build_split(name, "test", root, classes), train_tf,
+                eval_tf, tuple(cfg["mean"]), tuple(cfg["std"]), batch_size, num_workers,
+                build_split(name, "val", root, classes))

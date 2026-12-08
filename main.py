@@ -7,6 +7,7 @@ import textwrap
 import torch
 import torch.nn.functional as F
 import yaml
+from tqdm import tqdm
 from toolbox import apply_overrides, from_dict, load_yaml, save_yaml, to_dict
 from toolbox.torch import (
     Stepper,
@@ -81,7 +82,7 @@ def train_classifier(cfg):
     """Stage 1: train the classifier's head (and optionally the backbone) and save it."""
     seed_everything(cfg.seed)
     dev = get_device()
-    cfg.classes = cfg.classes or build_split(cfg.dataset, True, cfg.data_root).classes
+    cfg.classes = cfg.classes or build_split(cfg.dataset, "train", cfg.data_root).classes
     cfg.model = replace(cfg.model, n_classes=len(cfg.classes))
     model, _ = create_vision_model(cfg.model)
     model.to(dev)
@@ -99,17 +100,30 @@ def train_classifier(cfg):
     stepper = Stepper.from_config(optimizer, cfg.optim, scheduler=scheduler)
     out_dir = Path(cfg.out)
     save_yaml(cfg, out_dir / "config.yaml")
+    val = data.loader("val") if data.val is not None else None
+    bar = tqdm(total=len(loader))
     for epoch in range(cfg.epochs):
         model.train()
         if cfg.backbone_lr == 0:
             model.model.eval() #keep BatchNorm statistics, no dropout
-        total = 0.0
+        bar.reset()
+        bar.set_description(f"epoch {epoch + 1}/{cfg.epochs}")
+        total, hits, seen = 0.0, 0, 0
         for batch in loader:
-            loss = F.cross_entropy(model(batch["image"].to(dev)), batch["label"].to(dev))
+            logits, labels = model(batch["image"].to(dev)), batch["label"].to(dev)
+            loss = F.cross_entropy(logits, labels)
             stepper.backward(loss)
-            total += loss.item() / len(loader)
-        print(f"epoch {epoch + 1}/{cfg.epochs} loss {total:.4f}")
+            total += loss.item()
+            hits += (logits.argmax(-1) == labels).sum().item()
+            seen += len(labels)
+            bar.update()
+            bar.set_postfix(loss=f"{total / bar.n:.4f}", acc=f"{hits / seen:.4f}")
+        stats = f"loss {total / len(loader):.4f}  train acc {hits / seen:.4f}"
+        if val is not None:
+            stats += f"  val acc {accuracy(model, val, dev):.4f}"
+        bar.write(f"epoch {epoch + 1}/{cfg.epochs}  {stats}")
         save_weights(model.model, out_dir / "classifier.safetensors")
+    bar.close()
     print(f"test accuracy {accuracy(model, data.loader('test'), dev):.4f}")
 
 

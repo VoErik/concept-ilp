@@ -7,6 +7,8 @@ classifier symbolically; how concepts become rules is left open.
 1. **Classifier**: the model to explain, any timm model as a toolbox `VisionModel`
    (`create_vision_model`; default: frozen DINOv2 ViT-S/14 with 4 registers and a linear head).
    Images are resized to the model's input size (518 px for DINOv2, a 37 x 37 patch grid).
+   Training reports per epoch the loss, the training accuracy and the accuracy on the validation
+   split (on CLEVR-Hans confounded like the training split), and at the end the test accuracy.
 2. **Concepts**: an SAE from the toolbox (`create_sae`; default TopK, 1024 concepts, 8 on per
    patch) trained on the output of one layer of the classifier (`layer`, the *concept site*),
    arranged as one vector per patch (`VisionModel.spatial_tokens`: ViT tokens without the class and
@@ -67,7 +69,8 @@ CLEVR-Hans3 images x 1,369 DINOv2 patches x 384 dimensions is about 9.5 GB.
   So a classifier may learn a confounder, and the explanation should show it. Scenes are scaled to
   a square without cropping or flipping (which could remove rule objects or break left/right rules),
   so there is no augmentation.
-- `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
+- `folder`: any `<root>/<train|val|test>/<class>/<image>` layout (without `test`, `val` is the test
+  split).
 
 `classes` (e.g. `classes=["class 0","class 1"]`) keeps only some classes of a dataset.
 
