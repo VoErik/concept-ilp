@@ -12,6 +12,7 @@ a concept; concepts never see labels.
 * `class_accuracy`, `describe_concepts`: the classifier per class; concepts by the classes they fire on.
 """
 
+import contextlib
 import re
 
 import torch
@@ -93,53 +94,90 @@ def encode_dataset(model, sae, loader, layer, device):
 
 
 def reading_block(model, layer):
-    """The attention module of the ViT block that reads the concept site ``blocks.<i>``, or None."""
+    """The attention module of the ViT block that reads the concept site ``blocks.<i>``, or None
+    (also without a class token)."""
     match = re.fullmatch(r"blocks\.(\d+)", layer)
     blocks = getattr(model.model, "blocks", None)
+    if getattr(model.model, "cls_token", None) is None:
+        return None
     if match is None or blocks is None or int(match.group(1)) + 1 >= len(blocks):
         return None
     return f"blocks.{int(match.group(1)) + 1}.attn"
 
 
 @torch.no_grad()
-def site_statistics(model, loader, layer, device):
+def site_statistics(model, loader, layer, device, sae=None):
     """Per patch of every image: its token's norm at the concept site, and how much the class token
-    attends to it in the block that reads the site.
+    attends to it in the block that reads the site; the same for the prefix (class and register)
+    tokens, which the SAE was not trained on.
 
     Args:
         model (toolbox.torch.VisionModel): The classifier.
         loader (DataLoader): Unshuffled loader, in the order of `encode_dataset`'s output.
         layer (str): The concept site.
         device (torch.device): Device to run on.
+        sae (toolbox.torch.SparseAutoencoder, optional): If given, the prefix tokens are encoded too.
 
     Returns:
         dict: ``norm`` ``[N, R]``; ``attention`` ``[N, R]`` (the class token's attention to each
-        patch, averaged over the heads) and ``prefix_attention`` ``[N]`` (its attention to the class
-        and register tokens), both None unless the site is a ViT block followed by another one;
-        ``block`` (the attention module used, or None).
+        patch, averaged over the heads) and ``prefix_attention`` ``[N, P]`` (to each prefix token,
+        the class token itself first), both None unless the site is a ViT block with a class token
+        followed by another block; ``prefix_names`` (P names), ``prefix_norm`` ``[N, P]``; with
+        ``sae``: ``prefix_idx`` / ``prefix_val`` ``[N, P, k]`` (each prefix token's k strongest
+        concepts) and ``prefix_fvu`` ``[P]`` (share of each prefix token's variance over the images
+        the SAE fails to reconstruct; NaN for a token that is the same in every image); ``block``
+        (the attention module used, or None).
     """
     model.eval()
     block = reading_block(model, layer)
-    norms, attention, prefix_attention = [], [], []
+    keys = ("norm", "attention", "prefix_attention", "prefix_norm", "prefix_idx", "prefix_val")
+    result = {key: [] for key in keys}
+    sse = total = total_sq = 0
+    count = 0
     for batch in loader:
         x = batch["image"].to(device)
-        if block is None:
-            _, tokens, _ = site_tokens(model, x, layer)
-        else:
-            with model.capture(block, mode="input", detach=True) as acts:
-                _, tokens, _ = site_tokens(model, x, layer)
+        with contextlib.ExitStack() as stack:
+            acts = stack.enter_context(model.capture(block, mode="input", detach=True)) if block else {}
+            full = model.run_with_features(x, layers=layer).features
+        tokens, _ = model.spatial_tokens(full)
+        n_prefix = full.shape[1] - tokens.shape[1] if full.dim() == 3 else 0
+        prefix = full[:, :n_prefix].float()
+        result["norm"].append(tokens.norm(dim=-1).float().cpu())
+        result["prefix_norm"].append(prefix.norm(dim=-1).cpu())
+        if block is not None:
             attn = model.model.get_submodule(block)
             h = acts[block]
             b, n, _ = h.shape
             qkv = attn.qkv(h).reshape(b, n, 3, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
             q, k = attn.q_norm(qkv[0][:, :, :1]), attn.k_norm(qkv[1])
-            weights = ((q * attn.scale) @ k.transpose(-2, -1)).softmax(-1)[:, :, 0].mean(1)
-            prefix = n - tokens.shape[1]
-            attention.append(weights[:, prefix:].float().cpu())
-            prefix_attention.append(weights[:, :prefix].sum(-1).float().cpu())
-        norms.append(tokens.norm(dim=-1).float().cpu())
-    return {"norm": torch.cat(norms), "attention": torch.cat(attention) if attention else None,
-            "prefix_attention": torch.cat(prefix_attention) if prefix_attention else None, "block": block}
+            weights = ((q * attn.scale) @ k.transpose(-2, -1)).softmax(-1)[:, :, 0].mean(1).float()
+            result["attention"].append(weights[:, n_prefix:].cpu())
+            result["prefix_attention"].append(weights[:, :n_prefix].cpu())
+        if sae is not None and n_prefix:
+            z = sae.encode(prefix)
+            val, idx = z.topk(sae.cfg.k, dim=-1)
+            result["prefix_idx"].append(idx.int().cpu())
+            result["prefix_val"].append(val.half().cpu())
+            sse = sse + (sae.decode(z) - prefix).double().pow(2).sum((0, 2))
+            total = total + prefix.double().sum(0)
+            total_sq = total_sq + prefix.double().pow(2).sum((0, 2))
+            count += len(prefix)
+    out = {key: torch.cat(value) if value else None for key, value in result.items()}
+    out["prefix_fvu"] = None
+    if count:
+        variance = total_sq - total.pow(2).sum(-1) / count
+        out["prefix_fvu"] = torch.where(variance > 1e-6 * total_sq, sse / variance, float("nan")).float().cpu()
+    out["prefix_names"] = prefix_names(model, out["prefix_norm"].shape[1])
+    out["block"] = block
+    return out
+
+
+def prefix_names(model, n_prefix):
+    """Names of a ViT's prefix tokens: ``"class"`` and ``"register <i>"`` (``"prefix <i>"`` if unknown)."""
+    backbone = model.model
+    names = ["class"] if getattr(backbone, "cls_token", None) is not None else []
+    names += [f"register {i}" for i in range(getattr(backbone, "num_reg_tokens", 0) or 0)]
+    return names if len(names) == n_prefix else [f"prefix {i}" for i in range(n_prefix)]
 
 
 def concept_site_statistics(out, site):
@@ -213,6 +251,13 @@ def concept_gradients(model, sae, x, layer, target=None):
         ``attribution`` ``[B, R, n_concepts]`` (activations, gradients and their product per
         patch); ``grid`` ``(rows, cols)``. All on the CPU.
     """
+    logits, target, latents, gradient, grid = _gradients(model, sae, x, layer, target)
+    return {"logits": logits.cpu(), "target": target.cpu(), "latents": latents.cpu(),
+            "gradient": gradient.cpu(), "attribution": (latents * gradient).cpu(), "grid": grid}
+
+
+def _gradients(model, sae, x, layer, target):
+    """`concept_gradients` on the model's device: ``(logits, target, latents, gradient, grid)``."""
     model.eval()
     sae.eval()
     x = x.to(next(model.parameters()).device)
@@ -227,8 +272,40 @@ def concept_gradients(model, sae, x, layer, target=None):
     with torch.no_grad():
         latents = sae.encode(tokens)
         gradient = grads @ sae.W_dec.T
-    return {"logits": cap.output.detach().cpu(), "target": target.cpu(), "latents": latents.cpu(),
-            "gradient": gradient.cpu(), "attribution": (latents * gradient).cpu(), "grid": grid}
+    return cap.output.detach(), target, latents, gradient, grid
+
+
+def concept_use(model, sae, loader, layer, device):
+    """How much each concept contributes to the predicted class of every image of a loader.
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        loader (DataLoader): Unshuffled loader; outputs follow its order.
+        layer (str): The concept site.
+        device (torch.device): Device to run on.
+
+    Returns:
+        dict: ``attribution`` ``[N, n_concepts]`` (gradient x activation for the log probability of
+        the predicted class, summed over the patches, see `concept_gradients`) and ``target`` ``[N]``
+        (the predicted classes).
+    """
+    attribution, targets = [], []
+    for batch in loader:
+        _, target, latents, gradient, _ = _gradients(model, sae, batch["image"].to(device), layer, None)
+        attribution.append((latents * gradient).sum(1).cpu())
+        targets.append(target.cpu())
+    return {"attribution": torch.cat(attribution), "target": torch.cat(targets)}
+
+
+def class_use(use, n_classes):
+    """Per class, each concept's mean contribution over the images predicted as it, ``[classes, n_concepts]``
+    (`concept_use` output; NaN for classes never predicted)."""
+    per_class = torch.full((n_classes, use["attribution"].shape[1]), float("nan"))
+    for k in range(n_classes):
+        if (use["target"] == k).any():
+            per_class[k] = use["attribution"][use["target"] == k].mean(0)
+    return per_class
 
 
 def gradient_concepts(grads, i=0, top=20):

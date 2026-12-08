@@ -40,14 +40,15 @@ def load_classifier(model_dir, dev=None):
 
     Returns:
         tuple: ``(cfg, model, data)``: the stage's `config.ClassifierConfig`, the classifier (a
-        toolbox `VisionModel`) in eval mode, and its dataset with its transforms (`data.Data`).
+        toolbox `VisionModel`) in eval mode with frozen parameters, and its dataset with its
+        transforms (`data.Data`).
     """
     model_dir = Path(model_dir)
     cfg = load_yaml(ClassifierConfig, model_dir / "config.yaml")
     model, _ = create_vision_model(replace(cfg.model, pretrained=False,
                                            checkpoint_path=str(model_dir / "classifier.safetensors")))
     data = load_data(cfg.dataset, model, cfg.data_root, cfg.classes, cfg.batch_size, cfg.num_workers)
-    return cfg, model.to(get_device(dev)).eval(), data
+    return cfg, model.to(get_device(dev)).eval().requires_grad_(False), data
 
 
 def load_concepts(concept_dir, dev=None):
