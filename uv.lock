@@ -405,6 +405,7 @@ dependencies = [
     { name = "timm" },
     { name = "toolbox", extra = ["vision"] },
     { name = "torch" },
+    { name = "tqdm" },
 ]
 
 [package.metadata]
@@ -416,6 +417,7 @@ requires-dist = [
     { name = "timm", specifier = ">=1.0.31" },
     { name = "toolbox", extras = ["vision"], git = "https://github.com/VoErik/toolbox.git?rev=main" },
     { name = "torch", specifier = ">=2.15.0" },
+    { name = "tqdm", specifier = ">=4.70.1" },
 ]
 
 [[package]]
