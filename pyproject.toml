@@ -9,7 +9,11 @@ dependencies = [
     "matplotlib>=3.11.2",
     "pandas>=3.1.1",
     "pillow",
+    "pyyaml",
     "timm>=1.0.31",
+    # models, data loading, optimizers, checkpoints, configs and the SAE. Pin a tag or commit for
+    # reproducible runs; while developing both, use a local checkout: `uv add --editable ../toolbox`.
+    "toolbox[vision] @ git+https://github.com/VoErik/toolbox.git@claude/sweet-franklin-urr5tq",
     "torch>=2.15.0",
     "torchvision",
 ]

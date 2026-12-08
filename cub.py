@@ -13,10 +13,9 @@ import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from torch.utils.data import Dataset
 from torchvision import transforms as T
 
-from data import register_dataset
+from data import ImageSplit, register_dataset
 from evaluate import describe_concepts
 
 # CUB species that look very different from each other, for showing the method on an easy subset
@@ -29,68 +28,39 @@ DISTINCT = ["Black footed Albatross", "Red winged Blackbird", "Indigo Bunting", 
 # Dataset and class subsets
 # --------------------------------------------------------------------------------------------
 
-class CUB200(Dataset):
+def cub_dataset(root, train):
     """Caltech-UCSD Birds-200-2011 with the official train/test split.
 
-    Attributes:
-        root (Path): Dataset folder (the one containing ``images.txt``).
-        ids (list[int]): 1-based CUB image ids, in dataset order. Used to look up annotations.
-        paths (list[Path]): Image files, in dataset order.
-        targets (list[int]): 0-based class labels, in dataset order.
-        classes (list[str]): Readable class names, e.g. ``"Black footed Albatross"``.
-        transform (callable | None): Applied to each PIL image.
+    Args:
+        root (str | Path): Path to the ``CUB_200_2011`` folder (the one containing ``images.txt``).
+        train (bool): Training split if True, test split otherwise.
+
+    Returns:
+        ImageSplit: The split with readable class names (e.g. ``"Black footed Albatross"``, see
+        `class_names`); ``ids`` are the 1-based CUB image ids, used to look up annotations.
     """
-
-    def __init__(self, root, train=True, transform=None, classes=None):
-        """Read the split and label files.
-
-        Args:
-            root (str | Path): Path to the ``CUB_200_2011`` folder.
-            train (bool): Load the training split if True, otherwise the test split.
-            transform (callable, optional): Image transform, e.g. a timm eval transform.
-            classes (list[str], optional): Keep only these classes (readable names, see
-                `class_names`), relabeled 0.. in the given order.
-        """
-        self.root = root = Path(root)
-        read = lambda f, cols: pd.read_csv(root / f, sep=r"\s+", names=cols)
-        df = (
-            read("images.txt", ["id", "path"])
-            .merge(read("image_class_labels.txt", ["id", "label"]), on="id")
-            .merge(read("train_test_split.txt", ["id", "is_train"]), on="id")
-        )
-        df = df[df["is_train"] == int(train)]
-        names = class_names(root)
-        if classes is not None:
-            label = {names.index(c) + 1: i for i, c in enumerate(classes)}
-            df = df[df["label"].isin(label)].assign(label=lambda d: d["label"].map(label) + 1)
-            names = list(classes)
-        self.ids = df["id"].tolist()
-        self.paths = [root / "images" / p for p in df["path"]]
-        self.targets = (df["label"] - 1).tolist()
-        self.classes = names
-        self.transform = transform
-
-    def __len__(self):
-        return len(self.paths)
-
-    def __getitem__(self, i):
-        """Return ``(image, label)`` for item ``i``; the image is transformed if a transform is set."""
-        with Image.open(self.paths[i]) as img:
-            img = img.convert("RGB")
-        if self.transform is not None:
-            img = self.transform(img)
-        return img, self.targets[i]
-
-    def image_sizes(self):
-        """Original ``(width, height)`` of every image, in dataset order (reads file headers only)."""
-        sizes = []
-        for path in self.paths:
-            with Image.open(path) as img:
-                sizes.append(img.size)
-        return sizes
+    root = Path(root)
+    read = lambda f, cols: pd.read_csv(root / f, sep=r"\s+", names=cols)
+    df = (
+        read("images.txt", ["id", "path"])
+        .merge(read("image_class_labels.txt", ["id", "label"]), on="id")
+        .merge(read("train_test_split.txt", ["id", "is_train"]), on="id")
+    )
+    df = df[df["is_train"] == int(train)]
+    return ImageSplit([root / "images" / p for p in df["path"]], (df["label"] - 1).tolist(), class_names(root),
+                      root, df["id"].tolist())
 
 
-register_dataset("cub200", CUB200, "/home/voigt/data/CUB_200_2011")
+def image_sizes(split):
+    """Original ``(width, height)`` of every image of a split, in order (reads file headers only)."""
+    sizes = []
+    for path in split.paths:
+        with Image.open(path) as img:
+            sizes.append(img.size)
+    return sizes
+
+
+register_dataset("cub200", cub_dataset, "/home/voigt/data/CUB_200_2011")
 
 
 def class_names(root):
@@ -129,9 +99,9 @@ def subset_classes(root, names):
 # Annotations
 # --------------------------------------------------------------------------------------------
 
-def has_parts(dataset):
+def has_parts(split):
     """Whether the part annotations of a CUB split are on disk."""
-    return isinstance(dataset, CUB200) and (dataset.root / "parts" / "part_locs.txt").exists()
+    return split.ids is not None and (split.root / "parts" / "part_locs.txt").exists()
 
 
 def load_parts(root):
@@ -213,11 +183,12 @@ def to_crop_coords(points, image_sizes, transform):
 # Evaluation: where do concepts fire?
 # --------------------------------------------------------------------------------------------
 
-def part_regions(dataset, grid, radius=1):
+def part_regions(dataset, transform, grid, radius=1):
     """Locate CUB's parts and bird boxes on the region grid of the transformed images.
 
     Args:
-        dataset (CUB200): Dataset with the eval transform.
+        dataset (data.ImageSplit): A CUB split.
+        transform (callable): The eval transform the concept outputs were computed with.
         grid (tuple[int, int]): Region grid ``(rows, cols)``.
         radius (int): A region is "at" a part if within ``radius`` cells of the keypoint's cell.
 
@@ -229,8 +200,8 @@ def part_regions(dataset, grid, radius=1):
     names, locs = load_parts(dataset.root)
     ids = torch.tensor(dataset.ids) - 1
     locs = locs[ids]
-    sizes = dataset.image_sizes()
-    xy, (h, w) = to_crop_coords(locs[..., :2], sizes, dataset.transform)
+    sizes = image_sizes(dataset)
+    xy, (h, w) = to_crop_coords(locs[..., :2], sizes, transform)
     rows, cols = grid
     visible = (locs[..., 2] > 0) & (xy[..., 0] >= 0) & (xy[..., 0] < w) & (xy[..., 1] >= 0) & (xy[..., 1] < h)
     part_row = (xy[..., 1] / h * rows).floor()
@@ -239,7 +210,7 @@ def part_regions(dataset, grid, radius=1):
     near = (visible[..., None] & ((part_row[..., None] - region_row).abs() <= radius)
             & ((part_col[..., None] - region_col).abs() <= radius))
     boxes = load_boxes(dataset.root)[ids]
-    corners, _ = to_crop_coords(torch.stack([boxes[:, :2], boxes[:, :2] + boxes[:, 2:]], 1), sizes, dataset.transform)
+    corners, _ = to_crop_coords(torch.stack([boxes[:, :2], boxes[:, :2] + boxes[:, 2:]], 1), sizes, transform)
     cx, cy = (region_col + 0.5) * w / cols, (region_row + 0.5) * h / rows
     in_box = ((cx >= corners[:, 0, 0:1]) & (cx <= corners[:, 1, 0:1])
               & (cy >= corners[:, 0, 1:2]) & (cy <= corners[:, 1, 1:2]))
@@ -323,24 +294,24 @@ def describe_parts(out, class_names, parts):
     return descriptions
 
 
-def evaluate_explanations(test_ds, out_test, class_concepts):
+def evaluate_explanations(data, out_test, class_concepts):
     """Part-based concept descriptions and metrics, if the part annotations are there.
 
     The same interface as `clevr.evaluate_explanations`.
 
     Args:
-        test_ds (CUB200): Test split with the eval transform.
-        out_test (dict): `evaluate.encode_dataset` output on it.
+        data (data.Data): CUB with the classifier's transforms.
+        out_test (dict): `evaluate.encode_dataset` output on the test split.
         class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
 
     Returns:
         tuple[list[str] | None, dict[str, float]]: Concept descriptions and the `part_eval`
         metrics; ``(None, {})`` without part annotations.
     """
-    if not has_parts(test_ds):
+    if not has_parts(data.test):
         return None, {}
     used = torch.zeros(out_test["concepts"].shape[1], dtype=torch.bool)
     used[[c for cs in class_concepts.values() for c in cs]] = True
-    metrics, parts = part_eval(out_test, part_regions(test_ds, out_test["grid"]), used)
-    return describe_parts(out_test, test_ds.classes, parts), metrics
+    metrics, parts = part_eval(out_test, part_regions(data.test, data.eval_transform, out_test["grid"]), used)
+    return describe_parts(out_test, data.classes, parts), metrics
 

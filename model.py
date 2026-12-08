@@ -1,26 +1,32 @@
-"""The model to explain, the concept extractor and the propositional baseline.
+"""The model to explain and the propositional baseline.
 
-* `Classifier`: any timm model with a linear head. It is the fixed object being explained; nothing
-  here changes its architecture. `split` runs it up to the *concept site* and `finish` runs the
-  rest (``finish(*split(x))`` equals ``forward(x)`` exactly), so concepts can be read and edited
-  where the model computes with them: one vector per image region, on the model's causal path.
-  For ViTs these are the patch tokens entering the last block (the CLS token reads them there);
-  for CNNs the cells of the last feature map (the head pools them).
-* `TopKSAE`: a sparse autoencoder on the activations at the site; its latents are the concepts.
+* `Classifier`: any timm model with a linear head, as a toolbox `VisionModel` (loading, transforms,
+  layers, hooks). It is the fixed object being explained; nothing here changes its architecture.
+  `split` runs it up to the *concept site* and `finish` runs the rest (``finish(*split(x))``
+  equals ``forward(x)`` exactly), so concepts can be read and edited where the model computes
+  with them: one vector per image region, on the model's causal path. For ViTs these are the patch
+  tokens entering the last block (the CLS token reads them there); for CNNs the cells of the last
+  feature map (the head pools them).
 * `RuleLayer`: rules per class, conjunctions of binary features, learned to reproduce the
   classifier's predictions (the propositional baseline for the ILP programs).
+
+The concepts are the latents of a sparse autoencoder on the concept site
+(`toolbox.torch.sae.SparseAutoencoder`).
 """
 
-import timm
+from dataclasses import replace
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from toolbox.torch.models import VisionModel, VisionModelConfig
 
-class Classifier(nn.Module):
-    """A timm model with a linear head for ``num_classes``.
+
+class Classifier(VisionModel):
+    """A timm model with a linear head for ``num_classes``, with access to its concept site.
 
     Attributes:
-        net (nn.Module): The timm model.
+        model (nn.Module): The timm model (layer names are relative to it).
         num_features (int): Dimension of the activations at the concept site.
         is_vit (bool): Whether the model is a timm VisionTransformer.
     """
@@ -34,17 +40,23 @@ class Classifier(nn.Module):
             img_size (int): Input size; ViTs are built for it, CNNs accept any size.
             pretrained (bool): Load pretrained weights.
         """
-        super().__init__()
+        cfg = VisionModelConfig(name=backbone, n_classes=num_classes, pretrained=pretrained,
+                                kwargs={"img_size": img_size}, input_size=(3, img_size, img_size))
         try:
-            self.net = timm.create_model(backbone, pretrained=pretrained, num_classes=num_classes, img_size=img_size)
+            super().__init__(cfg)
         except TypeError:  # models without an img_size argument, e.g. CNNs
-            self.net = timm.create_model(backbone, pretrained=pretrained, num_classes=num_classes)
-        self.num_features = self.net.num_features
-        self.is_vit = hasattr(self.net, "blocks") and hasattr(self.net, "_pos_embed")
+            super().__init__(replace(cfg, kwargs={}))
+        self.num_features = self.model.num_features
+        self.is_vit = hasattr(self.model, "blocks") and hasattr(self.model, "_pos_embed")
+
+    def head_name(self):
+        """Name of the classification head module (e.g. ``"head"`` or ``"fc"``)."""
+        head = self.model.get_classifier()
+        return next(name for name, module in self.model.named_modules() if module is head)
 
     def forward(self, x):
         """Return logits ``[B, classes]`` for normalized images ``[B, 3, H, W]``."""
-        return self.net(x)
+        return self.model(x)
 
     def split(self, x):
         """Run the model up to the concept site.
@@ -58,12 +70,12 @@ class Classifier(nn.Module):
             ``(rows, cols)``.
         """
         if self.is_vit:
-            net = self.net
+            net = self.model
             t = net.norm_pre(net.patch_drop(net._pos_embed(net.patch_embed(x))))
             t = net.blocks[:-1](t)
             p = net.num_prefix_tokens
             return t[:, p:], (t[:, :p], tuple(net.patch_embed.grid_size))
-        fmap = self.net.forward_features(x)
+        fmap = self.model.forward_features(x)
         nchw = fmap.shape[1] == self.num_features
         cells = fmap.permute(0, 2, 3, 1) if nchw else fmap  # [B, H, W, C], as e.g. Swin returns it
         b, h, w, c = cells.shape
@@ -80,30 +92,31 @@ class Classifier(nn.Module):
             torch.Tensor: Logits ``[B, classes]``.
         """
         if self.is_vit:
-            t = self.net.blocks[-1](torch.cat([ctx[0], acts], 1))
-            return self.net.forward_head(self.net.norm(t))
+            t = self.model.blocks[-1](torch.cat([ctx[0], acts], 1))
+            return self.model.forward_head(self.model.norm(t))
         nchw, (h, w) = ctx
         fmap = acts.reshape(len(acts), h, w, -1)
-        return self.net.forward_head(fmap.permute(0, 3, 1, 2) if nchw else fmap)
+        return self.model.forward_head(fmap.permute(0, 3, 1, 2) if nchw else fmap)
 
     @torch.no_grad()
     def region_weights(self, acts, ctx):
         """How much the classifier reads each region.
 
-        For ViTs: the CLS token's attention to each patch token in the last block (mean over
-        heads), i.e. how the classification token aggregates the regions. For CNNs: uniform, as the
-        head averages all cells.
+        For ViTs: the norm of each patch token's contribution to the CLS token's attention output
+        in the last block (attention weight times value, over all heads, through the output
+        projection), i.e. how much each region moves the classification token. For CNNs (and ViTs
+        without a CLS token): uniform, as the head averages all cells.
 
         Args:
             acts (torch.Tensor): ``[B, R, D]`` activations from `split`.
             ctx: Context from `split`.
 
         Returns:
-            torch.Tensor: ``[B, R]`` non-negative weights (ViT: share of the CLS token's attention).
+            torch.Tensor: ``[B, R]`` non-negative weights.
         """
-        if not self.is_vit or self.net.num_prefix_tokens == 0:
+        if not self.is_vit or self.model.num_prefix_tokens == 0:
             return torch.full(acts.shape[:2], 1 / acts.shape[1], device=acts.device)
-        block, prefix = self.net.blocks[-1], ctx[0]
+        block, prefix = self.model.blocks[-1], ctx[0]
         h = block.norm1(torch.cat([prefix, acts], 1))
         attn = block.attn
         B, N, C = h.shape
@@ -116,58 +129,6 @@ class Classifier(nn.Module):
         # Concatenate heads [B, R, C], project through W_O, and take L2 norm per region
         out = attn.proj(contrib.transpose(1, 2).reshape(B, N - p, C))
         return out.norm(dim=-1)
-
-
-class TopKSAE(nn.Module):
-    """Sparse autoencoder that keeps the k largest latents per input vector (Gao et al., 2024).
-
-    TopK gives exactly k active latents per vector, so "latent > 0" is a natural binary concept.
-    Works on any leading shape, e.g. ``[N, D]`` or ``[B, R, D]``.
-
-    Attributes:
-        k (int): Active latents per input vector.
-        enc (nn.Linear): Encoder ``D -> n_concepts``.
-        dec (nn.Linear): Decoder ``n_concepts -> D``; column c is concept c's direction.
-    """
-
-    def __init__(self, d, n_concepts, k):
-        """Initialize with the decoder as the normalized transpose of the encoder.
-
-        Args:
-            d (int): Activation dimension.
-            n_concepts (int): Number of latents (concepts).
-            k (int): Active latents per input vector.
-        """
-        super().__init__()
-        self.k = k
-        self.enc = nn.Linear(d, n_concepts)
-        self.dec = nn.Linear(n_concepts, d)
-        with torch.no_grad():
-            self.dec.weight.copy_(F.normalize(self.enc.weight.T, dim=0))
-            self.dec.bias.zero_()
-
-    def encode(self, x):
-        """Return latents ``[..., n_concepts]``: the k largest pre-activations (ReLU-ed), others 0."""
-        pre = self.enc(x - self.dec.bias)
-        values, idx = pre.topk(self.k, dim=-1)
-        return torch.zeros_like(pre).scatter(-1, idx, F.relu(values))
-
-    def forward(self, x):
-        """Return ``(reconstruction, latents)`` for ``x`` of shape ``[..., D]``."""
-        z = self.encode(x)
-        return self.dec(z), z
-
-    @torch.no_grad()
-    def normalize_decoder(self):
-        self.dec.weight.copy_(F.normalize(self.dec.weight, dim=0))
-
-    @torch.no_grad()
-    def remove_parallel_grads(self):
-        if self.dec.weight.grad is None:
-            return
-        w = self.dec.weight
-        proj = (w * w.grad).sum(dim=0, keepdim=True)
-        w.grad.sub_(proj * w)
 
 
 class RuleLayer(nn.Module):

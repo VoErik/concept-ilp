@@ -21,6 +21,9 @@ with the old one concept by concept.
 
 import torch
 import torch.nn.functional as F
+from toolbox.optim import OptimizerConfig
+from toolbox.torch.optim import create_optimizer
+from toolbox.torch.training import Stepper
 
 from evaluate import class_accuracy, intervention_test
 
@@ -49,7 +52,7 @@ def correction_losses(classifier, sae, x, y, flagged):
 
     Args:
         classifier (Classifier): The model being corrected.
-        sae (TopKSAE): The SAE that defines the concepts (fixed).
+        sae (SparseAutoencoder): The SAE that defines the concepts (fixed).
         x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
         y (torch.Tensor): ``[B]`` true labels.
         flagged (torch.Tensor): ``[n_concepts]`` bool, the concepts the classifier should not use.
@@ -61,10 +64,10 @@ def correction_losses(classifier, sae, x, y, flagged):
         acts, ctx = classifier.split(x)
         z = sae.encode(acts)
         f = flagged.float()
-        delta = (z * f) @ sae.dec.weight.T
-        acts_recon_clean = sae.dec(z * (1.0 - f))  # no reconstruction residual e
+        acts_removed = sae.ablate(acts, f, z)
+        acts_recon_clean = sae.decode(z * (1.0 - f))  # no reconstruction error
     log_p = classifier.finish(acts, ctx).log_softmax(-1)
-    log_p_removed = classifier.finish(acts - delta, ctx).log_softmax(-1)
+    log_p_removed = classifier.finish(acts_removed, ctx).log_softmax(-1)
     log_p_recon = classifier.finish(acts_recon_clean, ctx).log_softmax(-1)
     ce = (F.nll_loss(log_p, y) + F.nll_loss(log_p_removed, y) + F.nll_loss(log_p_recon, y)) / 3.0
     invariance = F.kl_div(log_p, log_p_removed.detach(), log_target=True, reduction="batchmean")
@@ -76,8 +79,8 @@ def correct(classifier, sae, loader, flagged, epochs=5, lr=1e-4, weight=1.0, dev
 
     Args:
         classifier (Classifier): The model to correct.
-        sae (TopKSAE): The SAE that defines the concepts.
-        loader (DataLoader): Training images with their true labels.
+        sae (SparseAutoencoder): The SAE that defines the concepts.
+        loader (DataLoader): Training images with their true labels (`data.Data.loader`).
         flagged (torch.Tensor): ``[n_concepts]`` bool, the concepts the classifier should not use.
         epochs (int): Passes over the training images.
         lr (float): Learning rate (AdamW).
@@ -88,20 +91,19 @@ def correct(classifier, sae, loader, flagged, epochs=5, lr=1e-4, weight=1.0, dev
     classifier.eval()  # no dropout, fixed normalization statistics: only the weights change
     sae.eval().requires_grad_(False)
     flagged = flagged.to(device)
-    params = downstream_parameters(classifier, next(iter(loader))[0][:2].to(device))
+    params = downstream_parameters(classifier, next(iter(loader))["image"][:2].to(device))
     trainable = {id(p) for p in params}
     for p in classifier.parameters():
         p.requires_grad_(id(p) in trainable)
     print(f"training {sum(p.numel() for p in params)} of {sum(p.numel() for p in classifier.parameters())} "
           f"parameters (downstream of the concept site)")
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    stepper = Stepper(create_optimizer(classifier, OptimizerConfig(name="adamw", lr=lr)))  # trainable ones only
     for epoch in range(epochs):
         totals = torch.zeros(2)
-        for x, y in loader:
-            ce, inv = correction_losses(classifier, sae, x.to(device), y.to(device), flagged)
-            opt.zero_grad(set_to_none=True)
-            (ce + weight * inv).backward()
-            opt.step()
+        for batch in loader:
+            x, y = batch["image"].to(device), batch["label"].to(device)
+            ce, inv = correction_losses(classifier, sae, x, y, flagged)
+            stepper.backward(ce + weight * inv)
             totals += torch.tensor([ce.item(), inv.item()]) / len(loader)
         print(f"epoch {epoch + 1}/{epochs}: cross-entropy {totals[0]:.4f}, invariance {totals[1]:.4f}")
     for p in classifier.parameters():
@@ -113,7 +115,7 @@ def reliance(classifier, sae, loader, out, flagged, class_names, device):
 
     Args:
         classifier (Classifier): The model.
-        sae (TopKSAE): The SAE that defines the concepts.
+        sae (SparseAutoencoder): The SAE that defines the concepts.
         loader (DataLoader): Unshuffled test loader.
         out (dict): `evaluate.encode_dataset` output of this classifier on the test images.
         flagged (torch.Tensor): ``[n_concepts]`` bool.

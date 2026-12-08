@@ -30,15 +30,15 @@ def encode_dataset(classifier, sae, loader, device):
 
     Args:
         classifier (Classifier): The model being explained (eval mode).
-        sae (TopKSAE): Trained SAE.
-        loader (DataLoader): Unshuffled loader; outputs follow its order.
+        sae (SparseAutoencoder): Trained SAE (eval mode).
+        loader (DataLoader): Unshuffled loader (`data.Data.loader`); outputs follow its order.
         device (torch.device): Device to run on.
 
     Returns:
         dict: ``logits`` ``[N, classes]``; ``labels`` ``[N]``; ``concepts`` ``[N, n_concepts]``
         binary (on in some region); ``strength`` ``[N, n_concepts]`` (strongest region);
-        ``patch_idx`` / ``patch_val`` ``[N, R, k]`` (each region's active concepts and
-        activations); ``attention`` ``[N, R]`` (how much the classifier reads each region, see
+        ``patch_idx`` / ``patch_val`` ``[N, R, k]`` (each region's k strongest concepts and their
+        activations, k from the SAE's config); ``attention`` ``[N, R]`` (how much the classifier reads each region, see
         `Classifier.region_weights`); ``grid`` ``(rows, cols)``; ``sae_fvu`` (share of the
         activations' variance the SAE fails to reconstruct).
     """
@@ -47,10 +47,11 @@ def encode_dataset(classifier, sae, loader, device):
     out = {key: [] for key in keys}
     sse = total_sq = count = 0.0
     total = 0
-    for x, y in loader:
+    for batch in loader:
+        x, y = batch["image"], batch["label"]
         acts, ctx = classifier.split(x.to(device))
         recon, z = sae(acts)
-        val, idx = z.topk(sae.k, dim=-1)
+        val, idx = z.topk(sae.cfg.k, dim=-1)
         out["logits"].append(classifier.finish(acts, ctx).cpu())
         out["labels"].append(torch.as_tensor(y))
         out["concepts"].append((z > 0).any(1).float().cpu())
@@ -213,7 +214,7 @@ def remove_concepts(classifier, sae, x, remove):
 
     Args:
         classifier (Classifier): The model being explained.
-        sae (TopKSAE): The SAE that defines the concepts.
+        sae (SparseAutoencoder): The SAE that defines the concepts.
         x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
         remove (torch.Tensor): ``[B, n_concepts]`` bool, the concepts to remove per image.
 
@@ -221,9 +222,8 @@ def remove_concepts(classifier, sae, x, remove):
         tuple[torch.Tensor, torch.Tensor]: Logits ``[B, classes]`` before and after.
     """
     acts, ctx = classifier.split(x)
-    z = sae.encode(acts)
-    delta = (z * remove.float().to(z.device)[:, None]) @ sae.dec.weight.T
-    return classifier.finish(acts, ctx), classifier.finish(acts - delta, ctx)
+    edited = sae.ablate(acts, remove.to(acts.device)[:, None])
+    return classifier.finish(acts, ctx), classifier.finish(edited, ctx)
 
 
 @torch.no_grad()
@@ -244,7 +244,7 @@ def intervention_test(classifier, sae, loader, out, image_concepts, selected, de
 
     Args:
         classifier (Classifier): The model being explained.
-        sae (TopKSAE): The SAE that defines the concepts.
+        sae (SparseAutoencoder): The SAE that defines the concepts.
         loader (DataLoader): Unshuffled test loader (the one ``out`` was computed on).
         out (dict): `encode_dataset` output on the test images.
         image_concepts (torch.Tensor): ``[N, n_concepts]`` bool, each image's explanation concepts.
@@ -265,7 +265,8 @@ def intervention_test(classifier, sae, loader, out, image_concepts, selected, de
     keys = ["necessity", "necessity_random", "sufficiency", "sufficiency_random", "sufficiency_all",
             "prob_drop", "prob_drop_random"]
     hits, n, start = dict.fromkeys(keys, 0), 0, 0
-    for x, _ in loader:
+    for batch in loader:
+        x = batch["image"]
         local = selected[start:start + len(x)].nonzero().flatten()  # selected images in this batch
         ids = start + local
         start += len(x)
@@ -281,17 +282,16 @@ def intervention_test(classifier, sae, loader, out, image_concepts, selected, de
             candidates = (active[i] & ~rule[i]).nonzero().flatten().cpu()
             pick = candidates[torch.randperm(len(candidates), generator=g)[: int(rule[i].sum())]]
             rand[i, pick.to(device)] = True
-        part = lambda mask: (z * mask[:, None]) @ sae.dec.weight.T
+        part = lambda mask: sae.contribution(z * mask[:, None])
         keeps = lambda a: classifier.finish(a, ctx).argmax(-1) == target
-        prob = lambda a: classifier.finish(a, ctx).softmax(-1).gather(1, target[:, None])[:, 0]
         p_before = out["logits"][ids].to(device).softmax(-1).gather(1, target[:, None])[:, 0]
         for suffix, mask in [("", rule), ("_random", rand)]:
             logits = classifier.finish(acts - part(mask.float()), ctx)
             hits["necessity" + suffix] += (logits.argmax(-1) != target).sum().item()
             hits["prob_drop" + suffix] += (p_before - logits.softmax(-1).gather(1, target[:, None])[:, 0]).sum().item()
-        hits["sufficiency"] += keeps(part(rule.float()) + sae.dec.bias).sum().item()
-        hits["sufficiency_random"] += keeps(part(rand.float()) + sae.dec.bias).sum().item()
-        hits["sufficiency_all"] += keeps(sae.dec(z)).sum().item()
+        hits["sufficiency"] += keeps(part(rule.float()) + sae.b_dec).sum().item()
+        hits["sufficiency_random"] += keeps(part(rand.float()) + sae.b_dec).sum().item()
+        hits["sufficiency_all"] += keeps(sae.decode(z)).sum().item()
         n += len(ids)
     return {key: value / max(n, 1) for key, value in hits.items()} | {"tested_images": n}
 

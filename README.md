@@ -6,7 +6,7 @@ architecture, and every explanation is checked against it (fidelity and causal t
 
 1. **Classifier**: the model to explain, any timm classifier (default: frozen DINOv2 ViT-S/14 at
    224 px with a linear head).
-2. **Concepts**: a TopK sparse autoencoder (SAE) trained on the classifier's region activations; each
+2. **Concepts**: a TopK sparse autoencoder (SAE, from the toolbox) trained on the classifier's region activations; each
    latent is a concept, and concepts never see labels. The *concept site* is on the classifier's
    causal path: for ViTs the patch tokens entering the last block (the CLS token reads them there),
    for CNNs the cells of the last feature map (the head pools them).
@@ -18,16 +18,19 @@ architecture, and every explanation is checked against it (fidelity and causal t
 
 ```bash
 uv sync --extra ilp      # Popper; needs SWI-Prolog >= 9.1.12 on the PATH (see below)
-uv run main.py classifier --dataset clevr_hans --data-root /path/to/CLEVR-Hans3 --out runs/hans3
-uv run main.py concepts runs/hans3 --out runs/hans3/k8
+uv run main.py classifier dataset=clevr_hans data_root=/path/to/CLEVR-Hans3 out=runs/hans3
+uv run main.py concepts runs/hans3 out=runs/hans3/k8
 uv run main.py ilp runs/hans3/k8
-uv run main.py correct runs/hans3/k8 --oracle --out runs/hans3_fixed   # or --flag 430 138
+uv run main.py correct runs/hans3/k8 oracle=true out=runs/hans3_fixed   # or flag=[430,138]
 uv run main.py ilp runs/hans3_fixed/k8
 ```
 
-Each stage writes to its own folder: `classifier.pt`; `sae.pt` and `outputs.pt` (compact concept
+Settings are `key=value` pairs (nested ones dotted, e.g. `optim.lr=3e-4`; lists as `[a,b]`), or a YAML
+file with `--config`; `main.py <stage> -h` lists them with their defaults (they are defined in
+`config.py`). Each stage writes to its own folder, with its settings in `config.yaml`:
+`classifier.safetensors` (the timm model's weights); `sae.pt` and `outputs.pt` (compact concept
 outputs for the training and test images); `ilp_<group>/` with `programs.pl`, `programs.json`,
-`metrics.json` and the Popper task folders; the corrected `classifier.pt`, its concept run and
+`metrics.json` and the Popper task folders; the corrected `classifier.safetensors`, its concept run and
 `correction.json`. `explain.ipynb` walks through a run picture by picture: the classifier's mistakes,
 where it looks, what the program concepts fire on, the regions each clause binds, confounders
 (CLEVR-Hans), causal tests, and the classifier before and after a correction. `uv run checks.py` checks the invariants the
@@ -37,7 +40,7 @@ explanations rest on (below). Code is documented with Google-style docstrings; `
 ## Datasets
 
 - `clevr_hans`: [CLEVR-Hans3 / CLEVR-Hans7](https://github.com/ml-research/CLEVR-Hans) as unpacked
-  from the official archives (`--data-root` is the `CLEVR-Hans3` / `CLEVR-Hans7` folder; both are
+  from the official archives (`data_root` is the `CLEVR-Hans3` / `CLEVR-Hans7` folder; both are
   on TUdatalib, ~3 GB / ~5.5 GB, links in the CLEVR-Hans repository). Classes are defined by rules
   over objects, and in the training split some classes are confounded:
 
@@ -54,11 +57,10 @@ explanations rest on (below). Code is documented with Google-style docstrings; `
   So a classifier may learn a confounder, and the explanation should show it. Scenes are scaled to
   a square without cropping or flipping (which could remove rule objects or break left/right rules),
   so there is no augmentation. For CLEVR-Hans7, give the `ilp` stage
-  `--relations adjacent above left left_half right_half`.
-- `cub200`: CUB-200-2011. `--subset` restricts it to groups (last word of the class names, e.g.
+  `relations=[adjacent,above,left,left_half,right_half]`.
+- `cub200`: CUB-200-2011. `subset` restricts it to groups (last word of the class names, e.g.
   `Gull Tern`), single classes (`"Blue Jay"`) or `distinct`, a preset of 13 very different species.
 - `folder`: any `<root>/<train|test>/<class>/<image>` layout (`val` is used if there is no `test`).
-- `cifar100`.
 
 Datasets are registered by name in `data.py` (`register_dataset`); dataset-specific code lives in
 its own module (`cub.py`, `clevr.py`), which registers its dataset and provides
@@ -67,21 +69,22 @@ dataset's annotations.
 
 ## The ILP stage
 
-`main.py ilp` learns a program per class for all classes (`--group all`, the default) or for a group
-of similar classes (e.g. the gulls, `--group Gull`).
+`main.py ilp` learns a program per class for all classes (`group=all`, the default) or for a group
+of similar classes (e.g. the gulls, `group=Gull`).
 
-**Concepts.** Per class, a few concepts are selected (`--concepts-per-class`, default 5): by default
-those the classifier relies on most (`--selection causal`), chosen greedily: each step adds the
+**Concepts.** Per class, a few concepts are selected (`concepts_per_class`, default 5): by default
+those the classifier relies on most (`selection=causal`), chosen greedily: each step adds the
 concept whose removal inside the classifier, together with the concepts chosen so far, costs the
 class the most probability on its training images. Choosing jointly also finds concepts that only
-matter together (redundant evidence). `--selection frequency` takes the most class-specific ones
+matter together (redundant evidence). `selection=frequency` takes the most class-specific ones
 instead, as an ablation.
 
-**Facts.** Regions are blocks of `--pool` x `--pool` cells of the concept site's grid (default 2:
+**Facts.** Regions are blocks of `pool` x `pool` cells of the concept site's grid (default 2:
 a 16 x 16 ViT grid becomes 8 x 8). Each image becomes facts over its *attended* regions (the fewest
-regions holding half of the ViT's CLS-token attention in the last block; for CNNs all regions) that
+regions holding half of the patch tokens' contribution to the CLS token in the last block: attention
+weight times value, through the output projection; for CNNs all regions) that
 hold a selected concept,
-plus relations between regions (`--relations`, default `adjacent above`; also `left`, and the
+plus relations between regions (`relations`, default `[adjacent,above]`; also `left`, and the
 positions `left_half` / `right_half`; `above` also means "behind" in CLEVR scenes):
 
 ```prolog
@@ -89,12 +92,12 @@ region(i12, i12_r40).  c507(i12_r40).  adjacent(i12_r40, i12_r41).  above(i12_r4
 ```
 
 **Examples.** Positives are the training images the classifier assigns to the class, negatives
-those it assigns to the group's other classes, plus `--views` (default 4) augmented views of each,
+those it assigns to the group's other classes, plus `views` (default 4) augmented views of each,
 labeled by the classifier's prediction on that view (cached in `outputs_views<N>.pt`; skipped for
 datasets without augmentation, such as CLEVR-Hans). Each class's Popper task gets at most
-`--max-examples` (default 1000) of them, a random sample with at most half positives. Popper runs
-in noisy mode with at most `--max-rules` clauses per program, `--jobs` (default 4) classes in
-parallel, for at most `--timeout` seconds (default 600).
+`max_examples` (default 1000) of them, a random sample with at most half positives. Popper runs
+in noisy mode with at most `max_rules` clauses per program, `jobs` (default 4) classes in
+parallel, for at most `timeout` seconds (default 600).
 
 **Runtime.** Popper's runtime grows about linearly with the number of background facts (1.5 to
 2.5 s per 10,000 facts on synthetic CLEVR-like tasks), and relations between regions grow with the
@@ -143,13 +146,13 @@ is out of reach, since regions are patches, not objects.
 
 `main.py correct` fine-tunes the classifier so that it no longer relies on flagged concepts:
 explanatory interactive learning, right answers for the right reasons. The feedback is a set of
-concepts: given (`--flag 430 138`, e.g. after reading `programs.pl`), or on CLEVR-Hans chosen by a
-simulated user (`--oracle`) who knows the true rules and flags the concepts of a confounded class's
+concepts: given (`flag=[430,138]`, e.g. after reading `programs.pl`), or on CLEVR-Hans chosen by a
+simulated user (`oracle=true`) who knows the true rules and flags the concepts of a confounded class's
 explanation that encode the confounder (e.g. gray for class 0): a concept is flagged if it fires
 mostly on objects and the confounder value's share among them is closer to 1 than to chance. The
 oracle uses the *training* split's scene file, so no test image influences the correction.
 
-The loss is the cross-entropy on the true labels plus `--weight` times the KL divergence between the
+The loss is the cross-entropy on the true labels plus `weight` times the KL divergence between the
 classifier's prediction and its prediction with the flagged concepts removed from the concept-site
 activations: zero when the classifier ignores them. Only the weights after the concept site are
 trained (ViT: last block and head; CNN: head), so the architecture stays the same and so do the
@@ -164,8 +167,10 @@ classifier with `main.py ilp <out>/<concept run name>`; if the explanation revea
 `checks.py` verifies, without data:
 
 1. `finish(*split(x))` reproduces the classifier's output exactly (ViTs with and without register
-   tokens, ResNet, ConvNeXt, Swin), so concepts are read and edited on the model's own computation;
-2. the attention weights that define attended regions equal timm's own;
+   tokens, ResNet, ConvNeXt, Swin), so concepts are read and edited on the model's own computation
+   (for ViTs, `split` returns what a toolbox hook on the last block's input sees);
+2. the region weights that define attended regions equal the patch tokens' contributions to the CLS
+   token, computed from timm's own attention weights and values;
 3. removing no concepts leaves the logits unchanged, and removing all leaves the SAE's bias plus its
    reconstruction error;
 4. pooling regions sums concept activations and attention over each block of cells;
@@ -174,12 +179,14 @@ classifier with `main.py ilp <out>/<concept run name>`; if the explanation revea
 
 ## Files
 
-- `model.py`: classifier with `split` / `finish` at the concept site, TopK SAE, rule layer (baseline)
+- `model.py`: classifier (a toolbox `VisionModel`) with `split` / `finish` at the concept site, rule
+  layer (baseline)
 - `evaluate.py`: concept outputs, attended regions, the propositional baseline, causal tests
 - `ilp.py`: concept selection, Popper tasks, the clause matcher
 - `correct.py`: correction with feedback on the explanation
 - `main.py`: the stages
-- `data.py`: dataset registry, image folders and CIFAR-100, loaders and transforms
+- `data.py`: dataset registry, image splits, loaders (toolbox sources and `make_loader`)
+- `config.py`: the stages' settings
 - `clevr.py`: CLEVR-Hans, concepts described by objects, comparison with the class rules
 - `cub.py`: CUB-200-2011, class subsets, part-based evaluation
 - `viz.py`: plots for data, predictions, concepts and programs

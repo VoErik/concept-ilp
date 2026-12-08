@@ -1,22 +1,50 @@
-"""Dataset registry, generic datasets and loaders.
+"""Datasets: a registry of image datasets, their splits, and loaders built with the toolbox.
 
-Datasets are registered by name with `register_dataset`: a builder, a default folder and, if the
-default timm transforms do not fit, a transform builder. This module registers the generic ones:
+A dataset is registered by name (`register_dataset`) with a builder that returns an `ImageSplit`
+(a `toolbox.data.FileListSource`: image files, labels, class names), a default folder and, if the
+model's timm transforms do not fit, its own transforms. This module registers ``folder`` (any
+``<root>/<train|test>/<class>/<image>`` layout); `cub` and `clevr` register theirs when imported.
 
-* ``folder``: any dataset stored as ``<root>/<train|test>/<class>/<image>``.
-* ``cifar100``.
-
-Dataset-specific code lives in its own module, which registers its datasets when imported:
-`cub` (``cub200``) and `clevr` (``clevr_hans``).
+`load_data` bundles a dataset's splits with the classifier's transforms (`Data`), which builds
+toolbox loaders (batches are dicts with ``image``, ``label`` and ``path``) and eval views
+(``view[i] -> (image, label)``) for plots and single images.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from PIL import Image
-from timm.data import create_transform
-from torch.utils.data import DataLoader, Dataset
-from torchvision.datasets import CIFAR100
+import torch
+from toolbox.data import FileListSource, ImageFolderSource, map_field
+from toolbox.registry import Registry
+from toolbox.torch.data import make_loader
+
+
+class ImageSplit(FileListSource):
+    """One split of an image dataset: files, labels and class names.
+
+    Records are ``{"image": PIL image, "label": int, "path": str}``.
+
+    Attributes:
+        paths (list[Path]): Image files.
+        labels (list[int]): 0-based labels.
+        classes (list[str]): Class names.
+        root (Path | None): The dataset folder (for annotations).
+        ids (list | None): Dataset-specific ids of the images (e.g. CUB image ids), in order.
+    """
+
+    def __init__(self, paths, labels, classes, root=None, ids=None):
+        super().__init__(paths, labels)
+        self.classes = list(classes)
+        self.root = Path(root) if root is not None else None
+        self.ids = list(ids) if ids is not None else None
+
+    def select(self, classes):
+        """The images of ``classes`` (names) only, relabeled 0.. in the given order."""
+        label = {self.classes.index(c): i for i, c in enumerate(classes)}
+        keep = [j for j, y in enumerate(self.labels) if y in label]
+        return ImageSplit([self.paths[j] for j in keep], [label[self.labels[j]] for j in keep], classes,
+                          self.root, [self.ids[j] for j in keep] if self.ids is not None else None)
 
 
 class DatasetSpec(NamedTuple):
@@ -26,157 +54,144 @@ class DatasetSpec(NamedTuple):
     transforms: Callable | None = None
 
 
-DATASETS = {}  # name -> DatasetSpec
+DATASETS = Registry("datasets")  # name -> DatasetSpec
 
 
 def register_dataset(name, build, root=None, transforms=None):
     """Register a dataset under ``name``.
 
     Args:
-        name (str): Dataset name, as used on the command line.
-        build (callable): ``build(root, train, transform, classes)`` returns the split as a
-            dataset with ``.classes`` (names) and ``.transform``; ``classes`` (a list of names or
-            None) keeps only those classes, relabeled in the given order.
+        name (str): Dataset name, as used in the configs.
+        build (callable): ``build(root, train)`` returns the split as an `ImageSplit`.
         root (str, optional): Default data folder.
         transforms (callable, optional): ``transforms(cfg)`` returns ``(train_transform,
-            eval_transform)`` from a timm data config; defaults to timm's transforms.
+            eval_transform)`` from a timm data config; defaults to the model's timm transforms.
     """
-    DATASETS[name] = DatasetSpec(build, root, transforms)
+    DATASETS.add(name, DatasetSpec(build, root, transforms))
 
 
-class ImageList(Dataset):
-    """Images given as a list of files with labels.
-
-    Attributes:
-        paths (list[Path]): Image files.
-        targets (list[int]): 0-based labels.
-        classes (list[str]): Class names.
-        transform (callable | None): Applied to each PIL image.
-    """
-
-    def __init__(self, paths, targets, classes, transform=None):
-        """Store the file list.
-
-        Args:
-            paths (list[Path]): Image files.
-            targets (list[int]): 0-based labels, one per file.
-            classes (list[str]): Class names.
-            transform (callable, optional): Image transform.
-        """
-        self.paths, self.targets, self.classes, self.transform = list(paths), list(targets), list(classes), transform
-
-    def __len__(self):
-        return len(self.paths)
-
-    def __getitem__(self, i):
-        """Return ``(image, label)`` for item ``i``; the image is transformed if a transform is set."""
-        with Image.open(self.paths[i]) as img:
-            img = img.convert("RGB")
-        if self.transform is not None:
-            img = self.transform(img)
-        return img, self.targets[i]
-
-
-def keep_classes(paths, targets, names, classes):
-    """Restrict ``(paths, targets)`` to ``classes`` (names), relabeled in the given order.
-
-    Returns:
-        tuple[list, list[int], list[str]]: Kept paths, their new labels and the class names
-        (unchanged if ``classes`` is None).
-    """
-    if classes is None:
-        return paths, targets, names
-    label = {names.index(c): i for i, c in enumerate(classes)}
-    kept = [(p, label[t]) for p, t in zip(paths, targets) if t in label]
-    return [p for p, _ in kept], [t for _, t in kept], list(classes)
-
-
-def folder_dataset(root, train, transform=None, classes=None):
-    """A dataset stored as ``<root>/<train|test>/<class>/<image>`` (``val`` if there is no ``test``).
-
-    Args:
-        root (str | Path): Dataset folder.
-        train (bool): Training split if True, test split otherwise.
-        transform (callable, optional): Image transform.
-        classes (list[str], optional): Keep only these classes (folder names), in this order.
-
-    Returns:
-        ImageList: The split.
-    """
+def folder_dataset(root, train):
+    """A dataset stored as ``<root>/<train|test>/<class>/<image>`` (``val`` if there is no ``test``)."""
     if root is None:
-        raise ValueError("the folder dataset needs --data-root")
+        raise ValueError("the folder dataset needs data_root")
     root = Path(root)
-    split = root / ("train" if train else ("test" if (root / "test").exists() else "val"))
-    names = sorted(d.name for d in split.iterdir() if d.is_dir())
-    suffixes = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-    files = [(f, k) for k, name in enumerate(names) for f in sorted((split / name).rglob("*"))
-             if f.suffix.lower() in suffixes]
-    paths, targets, names = keep_classes([f for f, _ in files], [k for _, k in files], names, classes)
-    return ImageList(paths, targets, names, transform)
-
-
-def cifar100_dataset(root, train, transform=None, classes=None):
-    """CIFAR-100 (downloaded to ``root`` if missing); class subsets are not supported."""
-    if classes is not None:
-        raise ValueError("class subsets are not supported for cifar100")
-    return CIFAR100(root, train=train, transform=transform, download=True)
+    source = ImageFolderSource(root / ("train" if train else ("test" if (root / "test").exists() else "val")))
+    return ImageSplit(source.paths, source.labels, source.classes, root)
 
 
 register_dataset("folder", folder_dataset)
-register_dataset("cifar100", cifar100_dataset, "/home/voigt/data/cifar100")
 
 
-def build_dataset(name, train, transform, root=None, classes=None):
-    """Build a registered dataset by name.
+class EvalView:
+    """A split with the eval transform, indexed like a torch dataset: ``view[i] -> (image, label)``.
 
-    Args:
-        name (str): Registered name, see `DATASETS`.
-        train (bool): Training split if True, test split otherwise.
-        transform (callable): Image transform.
-        root (str | Path, optional): Data folder; defaults to the registered one.
-        classes (list[str], optional): Keep only these classes.
-
-    Returns:
-        torch.utils.data.Dataset: The split; it exposes ``.classes`` and ``.transform``.
+    Attributes:
+        split (ImageSplit): The split.
+        transform (callable): The eval transform.
+        classes (list[str]): Class names.
+        targets (list[int]): Labels, in dataset order.
     """
-    if name not in DATASETS:
-        raise ValueError(f"Unknown dataset {name!r}, expected one of {list(DATASETS)}")
-    spec = DATASETS[name]
-    return spec.build(root or spec.root, train, transform, classes)
+
+    def __init__(self, split, transform):
+        self.split, self.transform = split, transform
+        self.classes, self.targets = split.classes, split.labels
+
+    def __len__(self):
+        return len(self.split)
+
+    def __getitem__(self, i):
+        record = self.split[i]
+        return self.transform(record["image"]), record["label"]
 
 
-def make_transforms(name, cfg):
-    """``(train_transform, eval_transform)`` for a dataset, from a timm data config.
+@dataclass
+class Data:
+    """A dataset's splits with the classifier's transforms.
 
-    timm's defaults (augmentation for training, resize and center crop for evaluation) unless the
-    dataset registered its own.
-    """
-    spec = DATASETS[name]
-    if spec.transforms is not None:
-        return spec.transforms(cfg)
-    return create_transform(**cfg, is_training=True), create_transform(**cfg)
-
-
-def make_loaders(name, train_transform, eval_transform, batch_size=64, num_workers=4, root=None, classes=None):
-    """Build the training and test loaders.
-
-    Args:
-        name (str): Dataset name, see `build_dataset`.
-        train_transform (callable): Transform for training images (with augmentation).
-        eval_transform (callable): Transform for test images.
-        batch_size (int): Batch size of both loaders.
+    Attributes:
+        name (str): Registered dataset name.
+        train (ImageSplit): Training split.
+        test (ImageSplit): Test split.
+        train_transform (callable): Transform with augmentation (the eval transform if the dataset
+            has none, e.g. CLEVR-Hans).
+        eval_transform (callable): Transform for evaluation.
+        mean (tuple[float, ...]): Normalization mean (for plots).
+        std (tuple[float, ...]): Normalization std.
+        batch_size (int): Images per batch.
         num_workers (int): Loader worker processes.
-        root (str | Path, optional): Data folder.
+    """
+
+    name: str
+    train: ImageSplit
+    test: ImageSplit
+    train_transform: Callable
+    eval_transform: Callable
+    mean: tuple
+    std: tuple
+    batch_size: int = 64
+    num_workers: int = 4
+
+    @property
+    def classes(self):
+        """Class names."""
+        return self.test.classes
+
+    @property
+    def augmented(self):
+        """Whether training images are augmented (otherwise augmented views would repeat them)."""
+        return self.train_transform is not self.eval_transform
+
+    def loader(self, split="test", augment=False, shuffle=False, drop_last=False, seed=0):
+        """A toolbox loader over a split; batches are dicts with ``image``, ``label`` and ``path``.
+
+        Args:
+            split (str): ``"train"`` or ``"test"``.
+            augment (bool): Use the training transform (augmentation); else the eval transform.
+            shuffle (bool): Shuffle (seeded by ``seed``); unshuffled loaders keep dataset order.
+            drop_last (bool): Drop the last incomplete batch.
+            seed (int): Seed of the order and of the workers' augmentation.
+        """
+        tf = self.train_transform if augment else self.eval_transform
+        return make_loader(getattr(self, split), self.batch_size, shuffle=shuffle, drop_last=drop_last, seed=seed,
+                           num_workers=self.num_workers, transform=map_field("image", tf))
+
+    def view(self, split="test"):
+        """The split with the eval transform, ``view[i] -> (image, label)`` (see `EvalView`)."""
+        return EvalView(getattr(self, split), self.eval_transform)
+
+    def images(self, split, indices):
+        """``[n, 3, H, W]`` eval-transformed images of a split."""
+        view = self.view(split)
+        return torch.stack([view[int(i)][0] for i in indices])
+
+
+def build_split(name, train, root=None, classes=None):
+    """Build a split of a registered dataset, optionally restricted to ``classes`` (names, in this order)."""
+    spec = DATASETS.get(name)
+    split = spec.build(root or spec.root, train)
+    return split.select(classes) if classes else split
+
+
+def load_data(name, model, root=None, classes=None, batch_size=64, num_workers=4):
+    """A registered dataset with a model's transforms.
+
+    Args:
+        name (str): Registered dataset name.
+        model (toolbox.torch.models.VisionModel): The classifier; its timm data config gives the
+            transforms (unless the dataset registered its own) and the normalization.
+        root (str, optional): Data folder; defaults to the registered one.
         classes (list[str], optional): Keep only these classes.
+        batch_size (int): Images per batch.
+        num_workers (int): Loader worker processes.
 
     Returns:
-        tuple[DataLoader, DataLoader]: ``(train_loader, test_loader)``; the training loader
-        shuffles and drops the last incomplete batch, the test loader keeps dataset order.
+        Data: Both splits with their transforms.
     """
-    train_ds = build_dataset(name, True, train_transform, root, classes)
-    test_ds = build_dataset(name, False, eval_transform, root, classes)
-    kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=True)
-    return (
-        DataLoader(train_ds, shuffle=True, drop_last=True, **kwargs),
-        DataLoader(test_ds, shuffle=False, **kwargs),
-    )
+    cfg = model.data_config()
+    spec = DATASETS.get(name)
+    if spec.transforms is not None:
+        train_tf, eval_tf = spec.transforms(cfg)
+    else:
+        train_tf, eval_tf = model.get_transform(is_training=True), model.get_transform()
+    return Data(name, build_split(name, True, root, classes), build_split(name, False, root, classes), train_tf,
+                eval_tf, tuple(cfg["mean"]), tuple(cfg["std"]), batch_size, num_workers)
