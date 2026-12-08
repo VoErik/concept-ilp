@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from timm.data import create_transform
 
-from data import ImageList, keep_classes, register_dataset
+from data import ImageSplit, register_dataset
 
 ATTRIBUTES = ("size", "color", "material", "shape")
 
@@ -55,7 +55,7 @@ CONFOUNDERS = {
 # Dataset
 # --------------------------------------------------------------------------------------------
 
-def clevr_hans_dataset(root, train, transform=None, classes=None):
+def clevr_hans_dataset(root, train):
     """CLEVR-Hans3 / CLEVR-Hans7 as unpacked from the official archives.
 
     Images are ``<root>/<train|test>/images/CLEVR_Hans_classid_<k>_<index>.png``; the label is the
@@ -64,18 +64,16 @@ def clevr_hans_dataset(root, train, transform=None, classes=None):
     Args:
         root (str | Path): The ``CLEVR-Hans3`` or ``CLEVR-Hans7`` folder.
         train (bool): Training split if True, test split otherwise.
-        transform (callable, optional): Image transform.
-        classes (list[str], optional): Keep only these classes (``"class 0"``, ...), in this order.
 
     Returns:
-        ImageList: The split, with classes named ``"class 0"``, ``"class 1"``, ...
+        ImageSplit: The split, with classes named ``"class 0"``, ``"class 1"``, ...
     """
     split = Path(root) / ("train" if train else "test")
     files = sorted((split / "images").glob("*.png")) or sorted(split.rglob("*.png"))
+    if not files:
+        raise FileNotFoundError(f"no CLEVR-Hans images in {split}")
     labels = [int(re.search(r"classid_(\d+)", f.name).group(1)) for f in files]
-    names = [f"class {k}" for k in range(max(labels) + 1)]
-    paths, targets, names = keep_classes(files, labels, names, classes)
-    return ImageList(paths, targets, names, transform)
+    return ImageSplit(files, labels, [f"class {k}" for k in range(max(labels) + 1)], root)
 
 
 def clevr_transforms(cfg):
@@ -99,7 +97,7 @@ def load_scene_objects(dataset):
     """Objects of every image of a CLEVR-Hans split, from its scene file.
 
     Args:
-        dataset (ImageList): A CLEVR-Hans split (see `clevr_hans_dataset`).
+        dataset (data.ImageSplit): A CLEVR-Hans split (see `clevr_hans_dataset`).
 
     Returns:
         list[list[dict]] | None: Per image (in dataset order) its objects, each with ``bbox``
@@ -280,23 +278,23 @@ def confounder_concepts(class_concepts, stats, objects, confounders, min_on_obje
     return flagged
 
 
-def evaluate_explanations(test_ds, out_test, class_concepts):
+def evaluate_explanations(data, out_test, class_concepts):
     """Concept descriptions and the comparison with the class rules, if the scene file is there.
 
     Args:
-        test_ds (ImageList): CLEVR-Hans test split.
-        out_test (dict): `evaluate.encode_dataset` output on it.
+        data (data.Data): CLEVR-Hans with the classifier's transforms.
+        out_test (dict): `evaluate.encode_dataset` output on the test split.
         class_concepts (dict[int, list[int]]): Per class the concepts its explanation uses.
 
     Returns:
         tuple[list[str] | None, dict[str, float]]: Concept descriptions and metrics (prefixed
         ``clevr_``); ``(None, {})`` without a scene file.
     """
-    objects = load_scene_objects(test_ds)
+    objects = load_scene_objects(data.test)
     if objects is None:
         return None, {}
     stats = concept_objects(out_test, objects, out_test["grid"])
-    n = len(test_ds.classes)  # 3 or 7: CLEVR-Hans3 or CLEVR-Hans7 (no comparison for class subsets)
+    n = len(data.classes)  # 3 or 7: CLEVR-Hans3 or CLEVR-Hans7 (no comparison for class subsets)
     metrics = compare_with_rules(class_concepts, stats, objects, RULES[n], CONFOUNDERS[n]) if n in RULES else {}
     return describe_concepts(stats), {f"clevr_{k}": v for k, v in metrics.items()}
 

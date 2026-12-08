@@ -1,8 +1,10 @@
 """Checks of the invariants the explanations rest on; no data needed.
 
 1. ``finish(*split(x))`` reproduces ``forward(x)`` exactly (ViTs with and without register
-   tokens, CNNs, Swin), so concepts are read and edited on the model's own computation.
-2. `Classifier.region_weights` equals the CLS token's attention as timm computes it.
+   tokens, CNNs, Swin), so concepts are read and edited on the model's own computation; for ViTs,
+   ``split`` returns the patch tokens a hook on the last block's input sees.
+2. `Classifier.region_weights` equals each patch's contribution to the CLS token's attention
+   output, computed from timm's own attention weights and values.
 3. Removing no concepts leaves the logits unchanged; removing all of them leaves the SAE's bias
    and reconstruction error.
 4. Pooling regions (`evaluate.pool_regions`) sums concept activations and attention over each
@@ -22,10 +24,12 @@ import tempfile
 from pathlib import Path
 
 import torch
+from toolbox.torch.internals import capture, run_and_capture
+from toolbox.torch.sae import SAEConfig, SparseAutoencoder
 
 import ilp
 from evaluate import patch_map, pool_regions, remove_concepts
-from model import Classifier, TopKSAE
+from model import Classifier
 
 MODELS = [("vit_small_patch14_dinov2.lvd142m", 112), ("vit_small_patch14_reg4_dinov2.lvd142m", 112),
           ("resnet18", 112), ("convnext_atto", 112), ("swin_tiny_patch4_window7_224", 224)]
@@ -40,21 +44,27 @@ def check_model(name, size):
     acts, ctx = clf.split(x)
     assert torch.equal(clf(x), clf.finish(acts, ctx)), f"{name}: finish(split(x)) != forward(x)"
     if clf.is_vit:
-        attn = clf.net.blocks[-1].attn
+        last = f"blocks.{len(clf.model.blocks) - 1}"
+        _, seen = run_and_capture(clf.model, x, last, mode="input")
+        assert torch.equal(acts, seen[last][:, clf.model.num_prefix_tokens:]), f"{name}: concept site"
+        attn = clf.model.blocks[-1].attn
         fused, attn.fused_attn = attn.fused_attn, False  # timm's explicit softmax path, to read it
-        seen = {}
-        hook = attn.attn_drop.register_forward_hook(lambda m, i, o: seen.setdefault("attn", i[0]))
-        clf(x)
-        hook.remove()
+        with capture(clf.model, [f"{last}.attn.attn_drop", f"{last}.attn.qkv"], mode="input") as inputs, \
+                capture(clf.model, f"{last}.attn.qkv") as outputs:
+            clf(x)
         attn.fused_attn = fused
-        cls_attn = seen["attn"].mean(1)[:, 0, clf.net.num_prefix_tokens:]
-        assert torch.allclose(clf.region_weights(acts, ctx), cls_attn, atol=1e-6), f"{name}: region weights"
-    sae = TopKSAE(clf.num_features, 32, 4)
+        probs, qkv = inputs[f"{last}.attn.attn_drop"], outputs[f"{last}.attn.qkv"]  # [B, H, N, N], [B, N, 3C]
+        b, n, c, p = *inputs[f"{last}.attn.qkv"].shape, clf.model.num_prefix_tokens
+        v = qkv.reshape(b, n, 3, attn.num_heads, c // attn.num_heads)[:, :, 2]  # [B, N, H, C/H]
+        contrib = probs[:, :, 0, p:].transpose(1, 2)[..., None] * v[:, p:]  # [B, R, H, C/H]
+        expected = attn.proj(contrib.reshape(b, n - p, c)).norm(dim=-1)
+        assert torch.allclose(clf.region_weights(acts, ctx), expected, atol=1e-5), f"{name}: region weights"
+    sae = SparseAutoencoder(SAEConfig(d_in=clf.num_features, n_latents=32, k=4)).eval()
     before, after = remove_concepts(clf, sae, x, torch.zeros(2, 32, dtype=torch.bool))
     assert torch.allclose(before, after), f"{name}: removing no concepts changed the logits"
     _, after_all = remove_concepts(clf, sae, x, torch.ones(2, 32, dtype=torch.bool))
     recon, _ = sae(acts)
-    assert torch.allclose(after_all, clf.finish(acts - recon + sae.dec.bias, ctx), atol=1e-4), f"{name}: removing all"
+    assert torch.allclose(after_all, clf.finish(acts - recon + sae.b_dec, ctx), atol=1e-4), f"{name}: removing all"
     print(f"ok  {name}")
 
 

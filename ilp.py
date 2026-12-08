@@ -46,8 +46,8 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
 
     Args:
         classifier (Classifier): The model being explained.
-        sae (TopKSAE): The SAE that defines the concepts.
-        dataset (Dataset): Training images with the eval transform.
+        sae (SparseAutoencoder): The SAE that defines the concepts.
+        dataset (data.EvalView): Training images with the eval transform.
         indices (list[int]): The group's images in ``dataset``.
         preds (torch.Tensor): Classifier predictions for all of ``dataset``.
         classes (list[int]): The group's class indices.
@@ -63,7 +63,7 @@ def causal_concepts(classifier, sae, dataset, indices, preds, classes, candidate
     """
     device = device or next(classifier.parameters()).device
     cand_idx = torch.tensor(candidates, device=device)
-    cand_weights = sae.dec.weight[:, cand_idx]  # [D, C]
+    cand_weights = sae.W_dec[cand_idx].T  # [D, C]: the candidates' decoder directions
     selected, scores = set(), {}
     for k in classes:
         own = [i for i in indices if preds[i] == k]
