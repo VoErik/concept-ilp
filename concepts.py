@@ -103,6 +103,71 @@ def active_concepts(out, i):
     return list(zip(on[order].tolist(), strength[order].tolist()))
 
 
+def concept_gradients(model, sae, x, layer, target=None):
+    """Concepts and the gradient of a class's log probability with respect to them, for a batch.
+
+    The SAE decodes linearly, so the gradient with respect to concept ``c`` in patch ``p`` is
+    ``W_dec[c] · g[p]``, with ``g`` the gradient with respect to the concept-site tokens (from
+    `toolbox.torch.VisionModel.layer_gradients`). Its product with the concept's activation is the
+    concept's first-order contribution to the log probability (gradient x activation, in concept
+    space).
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
+        layer (str): The concept site.
+        target (Sequence[int] | torch.Tensor, optional): Class per image; defaults to the predicted one.
+
+    Returns:
+        dict: ``logits`` ``[B, classes]``; ``target`` ``[B]``; ``latents``, ``gradient`` and
+        ``attribution`` ``[B, R, n_concepts]`` (activations, gradients and their product per
+        patch); ``grid`` ``(rows, cols)``. All on the CPU.
+    """
+    model.eval()
+    sae.eval()
+    x = x.to(next(model.parameters()).device)
+    if target is None:
+        with torch.no_grad():
+            target = model(x).argmax(-1)
+    target = torch.as_tensor(target, device=x.device)
+    rows = torch.arange(len(x), device=x.device)
+    cap = model.layer_gradients(x, layer, lambda logits: logits.log_softmax(-1)[rows, target].sum())
+    tokens, grid = model.spatial_tokens(cap.activations[layer].detach())
+    grads, _ = model.spatial_tokens(cap.gradients[layer])
+    with torch.no_grad():
+        latents = sae.encode(tokens)
+        gradient = grads @ sae.W_dec.T
+    return {"logits": cap.output.detach().cpu(), "target": target.cpu(), "latents": latents.cpu(),
+            "gradient": gradient.cpu(), "attribution": (latents * gradient).cpu(), "grid": grid}
+
+
+def gradient_concepts(grads, i=0, top=20):
+    """One image's active concepts, the concepts the gradient points to, and their intersection.
+
+    Args:
+        grads (dict): `concept_gradients` output.
+        i (int): The image in its batch.
+        top (int): Number of concepts the gradient points to.
+
+    Returns:
+        dict: ``active`` (the concepts on in the image, strongest first, by activation in their
+        strongest patch), ``gradient`` (the ``top`` concepts with the largest gradient summed over
+        the patches, on or not), ``both`` (the concepts in ``gradient`` that are on, by attribution)
+        and per concept ``strength``, ``total_gradient`` and ``attribution`` (summed over the
+        patches) ``[n_concepts]``.
+    """
+    strength = grads["latents"][i].max(0).values
+    total_gradient = grads["gradient"][i].sum(0)
+    attribution = grads["attribution"][i].sum(0)
+    on = strength > 0
+    active = [c for c in strength.argsort(descending=True).tolist() if on[c]]
+    pointed = [c for c in total_gradient.argsort(descending=True)[:top].tolist() if total_gradient[c] > 0]
+    both = sorted((c for c in pointed if on[c]), key=lambda c: -attribution[c].item())
+    return {"active": active, "gradient": pointed, "both": both, "strength": strength,
+            "total_gradient": total_gradient, "attribution": attribution}
+
+
 def class_accuracy(out, class_names):
     """The classifier's accuracy per true class, ``{class name: accuracy}`` (on the output's images)."""
     preds, labels = out["logits"].argmax(-1), out["labels"]

@@ -3,15 +3,17 @@ import textwrap
 
 import matplotlib.pyplot as plt
 import torch
+import torch.nn.functional as F
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch, Rectangle
+from matplotlib.patches import Patch
 
-from concepts import active_concepts, patch_map
+from concepts import active_concepts, gradient_concepts, patch_map
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 SERIES_COLORS = ("#257de0", "#f47230", "#00b894")
 TEXT, TEXT_SECONDARY, GRID = "#191919", "#666666", "#e5e5e5"
+DIM = 0.45
 
 
 def denormalize(images, mean=IMAGENET_MEAN, std=IMAGENET_STD):
@@ -41,8 +43,8 @@ def show_images(images, titles=None, colors=None, ncols=8, size=2.0, suptitle=No
         ncols (int): Images per row.
         size (float): Size of each image in inches.
         suptitle (str, optional): Figure title.
-        maps (Sequence[torch.Tensor | None], optional): Per image a ``[rows, cols]`` concept map
-            (cells ``> 0`` are highlighted, the others darkened), or None for no overlay.
+        maps (Sequence[torch.Tensor | None], optional): Per image a ``[rows, cols]`` map, e.g. of
+            a concept's activations, or None for no overlay (see `overlay`).
         points (list, optional): Per image a list of ``(x, y, label)`` to mark, in pixels.
 
     Returns:
@@ -60,14 +62,7 @@ def show_images(images, titles=None, colors=None, ncols=8, size=2.0, suptitle=No
         _, h, w = images[i].shape
         ax.imshow(images[i].permute(1, 2, 0).numpy())
         if maps is not None and maps[i] is not None:
-            on = maps[i] > 0
-            shade = torch.zeros(*on.shape, 4)
-            shade[..., 3] = (~on).float() * 0.7  # darken patches where the concept is off
-            ax.imshow(shade.numpy(), extent=(0, w, h, 0), interpolation="nearest")
-            rows, cols = on.shape
-            for r, c in on.nonzero().tolist():
-                ax.add_patch(Rectangle((c * w / cols, r * h / rows), w / cols, h / rows,
-                                       fill=False, edgecolor="yellow", linewidth=1))
+            overlay(ax, maps[i], w, h)
         if points is not None:
             for x, y, label in points[i]:
                 ax.plot(x, y, "o", ms=4, mec="black", mfc="cyan")
@@ -79,6 +74,27 @@ def show_images(images, titles=None, colors=None, ncols=8, size=2.0, suptitle=No
         fig.suptitle(suptitle)
     plt.close(fig)  # shown once by the notebook's display, not again by the inline backend
     return fig
+
+
+def overlay(ax, grid_map, w, h, dim=DIM):
+    """Dim an image where a map is low: full brightness at the map's maximum, ``1 - dim`` where it is 0.
+
+    The map is scaled to its maximum, upsampled smoothly to the image and square-rooted (so weak
+    activations stay visible); negative values count as 0.
+
+    Args:
+        ax (matplotlib.axes.Axes): Axes showing the image.
+        grid_map (torch.Tensor): ``[rows, cols]`` map over the patch grid.
+        w (int): Image width in pixels.
+        h (int): Image height in pixels.
+        dim (float): Darkening where the map is 0, from 0 (none) to 1 (black).
+    """
+    m = grid_map.detach().float().cpu().clamp(min=0)
+    m = m / m.max() if m.max() > 0 else m
+    m = F.interpolate(m[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0].clamp(0, 1).sqrt()
+    shade = torch.zeros(h, w, 4)
+    shade[..., 3] = dim * (1 - m)
+    ax.imshow(shade.numpy(), extent=(0, w, h, 0))
 
 
 def _wrap(text, width=26, max_lines=5):
@@ -222,6 +238,44 @@ def show_active_concepts(dataset, out, index, top=8, mean=IMAGENET_MEAN, std=IMA
     maps = [None] + [patch_map(out, c)[int(index)].view(rows, cols) for c, _ in shown]
     return show_images(images, titles, ncols=ncols, suptitle=f"Image {index}: its {len(shown)} strongest concepts",
                        maps=maps)
+
+
+def show_gradient_concepts(dataset, grads, index, i=0, top=7, mean=IMAGENET_MEAN, std=IMAGENET_STD, ncols=8,
+                           descriptions=None):
+    """Plot one image's active concepts that the gradient of its class points to, where they are on.
+
+    Args:
+        dataset (Dataset): Dataset of the image (eval transform), for its label and class names.
+        grads (dict): `concepts.concept_gradients` output for a batch containing the image.
+        index (int): The image's index in ``dataset`` (for titles and its label).
+        i (int): The image in the batch of ``grads``.
+        top (int): Number of concepts to show (see `concepts.gradient_concepts`, ``both``).
+        mean (Sequence[float]): Normalization mean.
+        std (Sequence[float]): Normalization std.
+        ncols (int): Panels per row.
+        descriptions (Sequence[str], optional): Per concept a description for its panel title.
+
+    Returns:
+        matplotlib.figure.Figure: The image with the total positive attribution per patch, then one
+        panel per concept with its activations; titles give its activation (strongest patch) and
+        attribution (summed over the patches).
+    """
+    image, label = dataset[int(index)]
+    classes = getattr(dataset, "classes", None)
+    ranked = gradient_concepts(grads, i, top=max(top, 20))
+    shown = ranked["both"][:top]
+    rows, cols = grads["grid"]
+    target = int(grads["target"][i])
+    prob = grads["logits"][i].softmax(-1)[target].item()
+    images = denormalize(image[None], mean, std).expand(len(shown) + 1, -1, -1, -1)
+    titles = [f"image {index} | {_label(int(label), classes)}\ngradient of {_label(target, classes)} (p={prob:.2f})"]
+    titles += [f"c{c} act {ranked['strength'][c]:.2f} attr {ranked['attribution'][c]:+.3g}"
+               + (f": {descriptions[c]}" if descriptions is not None else "") for c in shown]
+    maps = [grads["attribution"][i].clamp(min=0).sum(-1).view(rows, cols)]
+    maps += [grads["latents"][i][:, c].view(rows, cols) for c in shown]
+    title = (f"Image {index}: {len(ranked['both'])} of the {len(ranked['gradient'])} concepts the gradient of "
+             f"{_label(target, classes)} points to most are on ({len(ranked['active'])} on in all)")
+    return show_images(images, titles, ncols=ncols, suptitle=title, maps=maps)
 
 
 def show_bars(groups, series, title=None, ylabel=None, reference=None, reference_label="chance", ylim=(0, 1),
