@@ -26,10 +26,6 @@ from data import ImageSplit, register_dataset
 ATTRIBUTES = ("size", "color", "material", "shape")
 
 
-# --------------------------------------------------------------------------------------------
-# Dataset
-# --------------------------------------------------------------------------------------------
-
 def clevr_hans_dataset(root, train):
     """CLEVR-Hans3 / CLEVR-Hans7 as unpacked from the official archives.
 
@@ -62,11 +58,6 @@ def clevr_transforms(cfg):
 
 
 register_dataset("clevr_hans", clevr_hans_dataset, "/home/voigt/data/CLEVR-Hans3", clevr_transforms)
-
-
-# --------------------------------------------------------------------------------------------
-# Scenes: which object each patch shows, and what each concept fires on
-# --------------------------------------------------------------------------------------------
 
 def load_scene_objects(dataset):
     """Objects of every image of a CLEVR-Hans split, from its scene file.
@@ -132,7 +123,7 @@ def concept_objects(out, objects, grid):
     m = out["concepts"].shape[1]
     values = {a: sorted({o[a] for objs in objects for o in objs}) for a in ATTRIBUTES}
     max_objs = max((len(objs) for objs in objects), default=0) or 1
-    codes = np.full((n, max_objs, len(ATTRIBUTES)), -1)  # attribute value codes per (image, object)
+    codes = np.full((n, max_objs, len(ATTRIBUTES)), -1) #attribute value codes per (image, object)
     for i, objs in enumerate(objects):
         for j, o in enumerate(objs):
             codes[i, j] = [values[a].index(o[a]) for a in ATTRIBUTES]

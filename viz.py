@@ -1,17 +1,3 @@
-"""Plots for inspecting data, predictions and concepts.
-
-Every function returns a closed matplotlib ``Figure``, so a notebook shows it exactly once: as the
-cell's last expression, or with ``display(fig)`` (e.g. in a loop). Scripts can call
-``fig.savefig(path)``. Images are expected as produced by the datasets (normalized
-``[C, H, W]`` tensors) and are denormalized with the model's ``mean`` / ``std``.
-
-Patch-level concept activations are drawn over the image: patches where the concept is off are
-darkened, patches where it is on keep their colors and are outlined.
-
-Charts (`show_bars`, `show_shares`) use a fixed, colorblind-safe series order (blue, orange, aqua),
-print their values on the marks, and keep text in neutral inks.
-"""
-
 import math
 import textwrap
 
@@ -24,7 +10,7 @@ from concepts import active_concepts, patch_map
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
-SERIES_COLORS = ("#257de0", "#f47230", "#00b894")  # categorical slots, always assigned in this order
+SERIES_COLORS = ("#257de0", "#f47230", "#00b894")
 TEXT, TEXT_SECONDARY, GRID = "#191919", "#666666", "#e5e5e5"
 
 

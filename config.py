@@ -1,11 +1,3 @@
-"""Settings of the stages, as dataclasses (YAML and ``key=value`` overrides via `toolbox.config`).
-
-Each stage writes its settings to ``config.yaml`` in its output folder, so every run folder says
-how it was made, and the next stage (and the notebook) restores the earlier one from there. The
-model and the SAE are configured with the toolbox's own `VisionModelConfig` and `SAEConfig`
-(nested settings, e.g. ``model.name=resnet50`` or ``sae.k=16``).
-"""
-
 from dataclasses import dataclass, field
 
 from toolbox.optim import OptimizerConfig

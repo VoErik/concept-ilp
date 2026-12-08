@@ -1,15 +1,3 @@
-"""Datasets: a registry of image datasets, their splits, and loaders built with the toolbox.
-
-A dataset is registered by name (`register_dataset`) with a builder that returns an `ImageSplit`
-(a `toolbox.data.FileListSource`: image files, labels, class names), a default folder and, if the
-model's timm transforms do not fit, its own transforms. This module registers ``folder`` (any
-``<root>/<train|test>/<class>/<image>`` layout); `clevr` registers ``clevr_hans`` when imported.
-
-`load_data` bundles a dataset's splits with the classifier's transforms (`Data`), which builds
-toolbox loaders (batches are dicts with ``image``, ``label`` and ``path``) and eval views
-(``view[i] -> (image, label)``) for plots and single images.
-"""
-
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -51,7 +39,7 @@ class DatasetSpec(NamedTuple):
     transforms: Callable | None = None
 
 
-DATASETS = Registry("datasets")  # name -> DatasetSpec
+DATASETS = Registry("datasets")
 
 
 def register_dataset(name, build, root=None, transforms=None):

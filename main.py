@@ -1,21 +1,3 @@
-"""Train a classifier and fit a concept extractor (an SAE) on its activations.
-
-1. ``classifier``: train the model to explain (any timm model, as a toolbox `VisionModel`, with a
-   linear head). Any trained timm classifier can take its place.
-2. ``concepts``: train a sparse autoencoder (``toolbox.torch.sae``) on the classifier's patch
-   activations at one layer (the concept site, see `concepts`) and store compact per-image concept
-   outputs for the training and test images: which concepts are on where.
-
-Usage (settings as ``key=value``, see `config` or ``main.py <stage> -h``)::
-
-    uv run main.py classifier dataset=clevr_hans data_root=/path/to/CLEVR-Hans3 out=runs/hans3
-    uv run main.py concepts runs/hans3 out=runs/hans3/k8
-
-Each stage reads the previous stage's folder and writes its own, with its settings in
-``config.yaml``: ``classifier.safetensors``; ``sae.pt`` and ``outputs.pt``. `load_classifier` and
-`load_concepts` restore them; ``explain.ipynb`` shows the concepts in the images.
-"""
-
 import argparse
 from dataclasses import replace
 from pathlib import Path
@@ -38,11 +20,6 @@ import clevr  # noqa: F401  (registers clevr_hans)
 from concepts import cache_activations, encode_dataset
 from config import ClassifierConfig, ConceptConfig
 from data import build_split, load_data
-
-
-# --------------------------------------------------------------------------------------------
-# Loading
-# --------------------------------------------------------------------------------------------
 
 def load_classifier(model_dir, dev=None):
     """Load a trained classifier and its data.
@@ -79,11 +56,6 @@ def load_concepts(concept_dir, dev=None):
     outputs = torch.load(concept_dir / "outputs.pt")
     return cfg, model, sae, data, outputs
 
-
-# --------------------------------------------------------------------------------------------
-# Stages
-# --------------------------------------------------------------------------------------------
-
 @torch.no_grad()
 def accuracy(model, loader, dev):
     """Share of the loader's images the classifier labels correctly."""
@@ -112,7 +84,7 @@ def train_classifier(cfg):
         freeze(model.model)
         unfreeze(model.model, f"{head}.**")
         optim = cfg.optim
-    else:  # two learning rates via the toolbox's layer-wise decay: the head is layer 1 of 1, the rest layer 0
+    else:
         optim = replace(cfg.optim, layer_decay=cfg.backbone_lr / cfg.optim.lr, num_layers=0)
     optimizer = create_optimizer(model.model, optim, layer_id_fn=lambda name, _: int(name.startswith(head + ".")))
     loader = data.loader("train", augment=True, shuffle=True, drop_last=True, seed=cfg.seed)
@@ -123,7 +95,7 @@ def train_classifier(cfg):
     for epoch in range(cfg.epochs):
         model.train()
         if cfg.backbone_lr == 0:
-            model.model.eval()  # frozen backbone: keep BatchNorm statistics, no dropout
+            model.model.eval() #keep BatchNorm statistics, no dropout
         total = 0.0
         for batch in loader:
             loss = F.cross_entropy(model(batch["image"].to(dev)), batch["label"].to(dev))
@@ -144,9 +116,8 @@ def train_concepts(cfg):
     try:
         acts = acts.to(dev)
     except torch.cuda.OutOfMemoryError:
-        pass  # sample batches from CPU memory
+        pass #sample from CPU memory
 
-    # a concept is dead (for aux_k) if it did not fire during a pass over all training vectors
     cfg.sae = replace(cfg.sae, d_in=acts.shape[1], dead_after=min(cfg.sae.dead_after, len(acts)))
     sae = create_sae(cfg.sae).to(dev)
     train_sae(sae, activation_batches(acts, cfg.batch_size, seed=cfg.seed, device=dev), cfg.steps, cfg.optim)
@@ -160,11 +131,6 @@ def train_concepts(cfg):
     save_yaml(cfg, out_dir / "config.yaml")
     sae.save(out_dir / "sae.pt", extra={"layer": cfg.layer})
     torch.save(outputs, out_dir / "outputs.pt")
-
-
-# --------------------------------------------------------------------------------------------
-# Command line
-# --------------------------------------------------------------------------------------------
 
 # stage -> (settings, the setting given as the positional argument, stage function)
 STAGES = {

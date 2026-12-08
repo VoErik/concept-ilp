@@ -126,7 +126,7 @@ def describe_concepts(out, class_names, top=2):
         list[str]: One description per concept (``"never on"`` for dead concepts).
     """
     concepts = out["concepts"].float()
-    per_class = F.one_hot(out["labels"], len(class_names)).float().T @ concepts  # [classes, n_concepts]
+    per_class = F.one_hot(out["labels"], len(class_names)).float().T @ concepts # [classes, n_concepts]
     share = per_class / concepts.sum(0).clamp(min=1)
     values, classes = share.topk(min(top, len(class_names)), dim=0)
     return [", ".join(f"{class_names[k]} {v:.0%}" for v, k in zip(values[:, c].tolist(), classes[:, c].tolist()))
