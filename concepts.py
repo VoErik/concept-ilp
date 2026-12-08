@@ -12,6 +12,8 @@ a concept; concepts never see labels.
 * `class_accuracy`, `describe_concepts`: the classifier per class; concepts by the classes they fire on.
 """
 
+import re
+
 import torch
 import torch.nn.functional as F
 
@@ -87,6 +89,93 @@ def encode_dataset(model, sae, loader, layer, device):
     result = {key: torch.cat(value) for key, value in out.items()}
     result["grid"] = grid
     result["sae_fvu"] = sse / (total_sq - (total.pow(2).sum() / count).item())
+    return result
+
+
+def reading_block(model, layer):
+    """The attention module of the ViT block that reads the concept site ``blocks.<i>``, or None."""
+    match = re.fullmatch(r"blocks\.(\d+)", layer)
+    blocks = getattr(model.model, "blocks", None)
+    if match is None or blocks is None or int(match.group(1)) + 1 >= len(blocks):
+        return None
+    return f"blocks.{int(match.group(1)) + 1}.attn"
+
+
+@torch.no_grad()
+def site_statistics(model, loader, layer, device):
+    """Per patch of every image: its token's norm at the concept site, and how much the class token
+    attends to it in the block that reads the site.
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        loader (DataLoader): Unshuffled loader, in the order of `encode_dataset`'s output.
+        layer (str): The concept site.
+        device (torch.device): Device to run on.
+
+    Returns:
+        dict: ``norm`` ``[N, R]``; ``attention`` ``[N, R]`` (the class token's attention to each
+        patch, averaged over the heads) and ``prefix_attention`` ``[N]`` (its attention to the class
+        and register tokens), both None unless the site is a ViT block followed by another one;
+        ``block`` (the attention module used, or None).
+    """
+    model.eval()
+    block = reading_block(model, layer)
+    norms, attention, prefix_attention = [], [], []
+    for batch in loader:
+        x = batch["image"].to(device)
+        if block is None:
+            _, tokens, _ = site_tokens(model, x, layer)
+        else:
+            with model.capture(block, mode="input", detach=True) as acts:
+                _, tokens, _ = site_tokens(model, x, layer)
+            attn = model.model.get_submodule(block)
+            h = acts[block]
+            b, n, _ = h.shape
+            qkv = attn.qkv(h).reshape(b, n, 3, attn.num_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+            q, k = attn.q_norm(qkv[0][:, :, :1]), attn.k_norm(qkv[1])
+            weights = ((q * attn.scale) @ k.transpose(-2, -1)).softmax(-1)[:, :, 0].mean(1)
+            prefix = n - tokens.shape[1]
+            attention.append(weights[:, prefix:].float().cpu())
+            prefix_attention.append(weights[:, :prefix].sum(-1).float().cpu())
+        norms.append(tokens.norm(dim=-1).float().cpu())
+    return {"norm": torch.cat(norms), "attention": torch.cat(attention) if attention else None,
+            "prefix_attention": torch.cat(prefix_attention) if prefix_attention else None, "block": block}
+
+
+def concept_site_statistics(out, site):
+    """Per concept: how many patches it fires on, how large their tokens are, and how much the class
+    token attends to them.
+
+    Norms and attention are relative to the same image's mean over its patches, so 1 is an average
+    patch. Storage tokens (patches holding global information) are few per image, large and
+    attended to; a class decision spread over the image fires on many patches.
+
+    Args:
+        out (dict): `encode_dataset` output.
+        site (dict): `site_statistics` output on the same images.
+
+    Returns:
+        dict: ``spread`` (mean number of patches the concept is on in, over the images where it is
+        on), ``norm`` and ``attention`` (mean relative norm of, and attention to, its patches; None
+        without attention), each ``[n_concepts]`` with NaN for concepts never on.
+    """
+    n_concepts = out["concepts"].shape[1]
+    on = out["patch_val"] > 0
+    concept = out["patch_idx"][on].long()
+    count = torch.bincount(concept, minlength=n_concepts).float()
+    images = out["concepts"].sum(0)
+    result = {"spread": count / images.clamp(min=1)}
+
+    def mean_over_patches(values):
+        relative = values / values.mean(1, keepdim=True)
+        per_entry = relative[:, :, None].expand_as(on)[on]
+        return torch.zeros(n_concepts).index_add_(0, concept, per_entry) / count
+
+    result["norm"] = mean_over_patches(site["norm"])
+    result["attention"] = mean_over_patches(site["attention"]) if site["attention"] is not None else None
+    for key in result:
+        if result[key] is not None:
+            result[key][images == 0] = float("nan")
     return result
 
 

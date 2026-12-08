@@ -1,6 +1,7 @@
 import math
 import textwrap
 
+import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import torch
 import torch.nn.functional as F
@@ -13,7 +14,8 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 SERIES_COLORS = ("#257de0", "#f47230", "#00b894")
 TEXT, TEXT_SECONDARY, GRID = "#191919", "#666666", "#e5e5e5"
-DIM = 0.45
+DIM = 0.55
+OUTLINE = 0.2
 
 
 def denormalize(images, mean=IMAGENET_MEAN, std=IMAGENET_STD):
@@ -76,11 +78,13 @@ def show_images(images, titles=None, colors=None, ncols=8, size=2.0, suptitle=No
     return fig
 
 
-def overlay(ax, grid_map, w, h, dim=DIM):
-    """Dim an image where a map is low: full brightness at the map's maximum, ``1 - dim`` where it is 0.
+def overlay(ax, grid_map, w, h, dim=DIM, outline=OUTLINE):
+    """Dim an image where a map is low and outline where it is high.
 
-    The map is scaled to its maximum, upsampled smoothly to the image and square-rooted (so weak
-    activations stay visible); negative values count as 0.
+    The map is scaled to its maximum and upsampled smoothly to the image; negative values count as
+    0. The image keeps its brightness at the maximum and is darkened by ``dim`` where the map is 0
+    (square-root falloff, so weak activations stay visible). A white line with a dark edge encloses
+    the region above ``outline`` times the maximum.
 
     Args:
         ax (matplotlib.axes.Axes): Axes showing the image.
@@ -88,13 +92,20 @@ def overlay(ax, grid_map, w, h, dim=DIM):
         w (int): Image width in pixels.
         h (int): Image height in pixels.
         dim (float): Darkening where the map is 0, from 0 (none) to 1 (black).
+        outline (float | None): Outline level relative to the maximum; None for no outline.
     """
     m = grid_map.detach().float().cpu().clamp(min=0)
     m = m / m.max() if m.max() > 0 else m
-    m = F.interpolate(m[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0].clamp(0, 1).sqrt()
+    m = F.interpolate(m[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0].clamp(0, 1)
     shade = torch.zeros(h, w, 4)
-    shade[..., 3] = dim * (1 - m)
+    shade[..., 3] = dim * (1 - m.sqrt())
     ax.imshow(shade.numpy(), extent=(0, w, h, 0))
+    if outline is not None and 0 < outline < m.max():
+        lines = ax.contour(torch.arange(w) + 0.5, torch.arange(h) + 0.5, m.numpy(), levels=[outline],
+                           colors="white", linewidths=1.0)
+        lines.set_path_effects([pe.withStroke(linewidth=2.2, foreground="black", alpha=0.6)])
+        ax.set_xlim(0, w)
+        ax.set_ylim(h, 0)
 
 
 def _wrap(text, width=26, max_lines=5):
