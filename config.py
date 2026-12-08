@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 
-from toolbox import OptimizerConfig
+from toolbox import OptimizerConfig, ScheduleConfig
 from toolbox.torch import SAEConfig, VisionModelConfig
 
 
@@ -17,8 +17,12 @@ class ClassifierConfig:
         model: The classifier (``toolbox.torch.VisionModelConfig``; any timm model name).
             ``n_classes`` is set from the data. Images are resized to the model's input size.
         epochs: Training epochs.
-        optim: Optimizer of the head (``toolbox.OptimizerConfig``).
-        backbone_lr: Learning rate of the backbone; 0 keeps it frozen.
+        optim: Optimizer (``toolbox.OptimizerConfig``); ``lr`` is the head's learning rate, the
+            schedule applies to the backbone's too.
+        backbone_lr: Learning rate of the backbone; 0 keeps it frozen (only the head is trained).
+        precision: Training precision: ``"bf16"``, ``"fp16"`` (with loss scaling) or ``"fp32"``.
+        grad_checkpointing: Recompute activations in the backward pass instead of storing them
+            (less memory, slower; timm models that support it).
         batch_size: Images per batch.
         num_workers: Loader worker processes.
         seed: Random seed.
@@ -30,10 +34,13 @@ class ClassifierConfig:
     classes: list[str] | None = None
     model: VisionModelConfig = field(
         default_factory=lambda: VisionModelConfig(name="vit_small_patch14_reg4_dinov2.lvd142m", pretrained=True))
-    epochs: int = 30
-    optim: OptimizerConfig = field(default_factory=lambda: OptimizerConfig(name="adamw", lr=1e-3))
-    backbone_lr: float = 0.0
-    batch_size: int = 64
+    epochs: int = 10
+    optim: OptimizerConfig = field(default_factory=lambda: OptimizerConfig(
+        name="adamw", lr=1e-3, weight_decay=0.05, schedule=ScheduleConfig(name="cosine", warmup_steps=300)))
+    backbone_lr: float = 1e-5
+    precision: str = "bf16"
+    grad_checkpointing: bool = False
+    batch_size: int = 32
     num_workers: int = 4
     seed: int = 0
 

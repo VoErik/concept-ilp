@@ -12,12 +12,14 @@ from toolbox import apply_overrides, from_dict, load_yaml, save_yaml, to_dict
 from toolbox.torch import (
     Stepper,
     activation_batches,
+    autocast,
     create_optimizer,
     create_scheduler,
     create_sae,
     create_vision_model,
     freeze,
     get_device,
+    grad_scaler,
     save_weights,
     seed_everything,
     train_sae,
@@ -65,10 +67,11 @@ def load_concepts(concept_dir, dev=None):
     return cfg, model, sae, data, outputs
 
 @torch.no_grad()
-def accuracy(model, loader, dev):
-    """Share of the loader's images the classifier labels correctly."""
+def accuracy(model, loader, dev, precision="fp32"):
+    """Share of the loader's images the classifier labels correctly (forward pass in ``precision``)."""
     model.eval()
-    hits = sum((model(b["image"].to(dev)).argmax(-1).cpu() == b["label"]).sum().item() for b in loader)
+    with autocast(dev, precision):
+        hits = sum((model(b["image"].to(dev)).argmax(-1).cpu() == b["label"]).sum().item() for b in loader)
     return hits / len(loader.dataset)
 
 
@@ -79,13 +82,15 @@ def head_name(model):
 
 
 def train_classifier(cfg):
-    """Stage 1: train the classifier's head (and optionally the backbone) and save it."""
+    """Stage 1: train the classifier (by default fine-tune it; or only its head) and save it."""
     seed_everything(cfg.seed)
     dev = get_device()
     cfg.classes = cfg.classes or build_split(cfg.dataset, "train", cfg.data_root).classes
     cfg.model = replace(cfg.model, n_classes=len(cfg.classes))
     model, _ = create_vision_model(cfg.model)
     model.to(dev)
+    if cfg.grad_checkpointing:
+        model.model.set_grad_checkpointing(True)
     data = load_data(cfg.dataset, model, cfg.data_root, cfg.classes, cfg.batch_size, cfg.num_workers)
     head = head_name(model)
     if cfg.backbone_lr == 0:
@@ -97,7 +102,7 @@ def train_classifier(cfg):
     optimizer = create_optimizer(model.model, optim, layer_id_fn=lambda name, _: int(name.startswith(head + ".")))
     loader = data.loader("train", augment=True, shuffle=True, drop_last=True, seed=cfg.seed)
     scheduler = create_scheduler(optimizer, cfg.optim, total_steps=cfg.epochs * len(loader))
-    stepper = Stepper.from_config(optimizer, cfg.optim, scheduler=scheduler)
+    stepper = Stepper.from_config(optimizer, cfg.optim, scheduler=scheduler, scaler=grad_scaler(dev, cfg.precision))
     out_dir = Path(cfg.out)
     save_yaml(cfg, out_dir / "config.yaml")
     val = data.loader("val") if data.val is not None else None
@@ -110,8 +115,10 @@ def train_classifier(cfg):
         bar.set_description(f"epoch {epoch + 1}/{cfg.epochs}")
         total, hits, seen = 0.0, 0, 0
         for batch in loader:
-            logits, labels = model(batch["image"].to(dev)), batch["label"].to(dev)
-            loss = F.cross_entropy(logits, labels)
+            labels = batch["label"].to(dev)
+            with autocast(dev, cfg.precision):
+                logits = model(batch["image"].to(dev))
+                loss = F.cross_entropy(logits, labels)
             stepper.backward(loss)
             total += loss.item()
             hits += (logits.argmax(-1) == labels).sum().item()
@@ -120,11 +127,11 @@ def train_classifier(cfg):
             bar.set_postfix(loss=f"{total / bar.n:.4f}", acc=f"{hits / seen:.4f}")
         stats = f"loss {total / len(loader):.4f}  train acc {hits / seen:.4f}"
         if val is not None:
-            stats += f"  val acc {accuracy(model, val, dev):.4f}"
+            stats += f"  val acc {accuracy(model, val, dev, cfg.precision):.4f}"
         bar.write(f"epoch {epoch + 1}/{cfg.epochs}  {stats}")
         save_weights(model.model, out_dir / "classifier.safetensors")
     bar.close()
-    print(f"test accuracy {accuracy(model, data.loader('test'), dev):.4f}")
+    print(f"test accuracy {accuracy(model, data.loader('test'), dev, cfg.precision):.4f}")
 
 
 def train_concepts(cfg):
