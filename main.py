@@ -145,25 +145,44 @@ def parse_args(argv=None):
     if not argv or argv[0] not in STAGES:
         print(__doc__)
         raise SystemExit(0 if argv and argv[0] in ("-h", "--help") else f"stages: {', '.join(STAGES)}")
+    
     stage, (cls, positional, _) = argv[0], STAGES[argv[0]]
     defaults = textwrap.indent(yaml.safe_dump(to_dict(cls()), sort_keys=False), "  ")
-    p = argparse.ArgumentParser(prog=f"main.py {stage}", description=cls.__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog=f"defaults:\n{defaults}")
+
+    p = argparse.ArgumentParser(
+        prog=f"main.py {stage}", 
+        description=cls.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"defaults:\n{defaults}"
+    )
     if positional:
-        p.add_argument(positional, help=f"folder (the {positional!r} setting)")
-    p.add_argument("overrides", nargs="*", metavar="key=value",
-                   help="settings to change, e.g. model.name=resnet50 sae.k=16 optim.lr=3e-4")
-    p.add_argument("--config", help="YAML file with settings to start from")
+        p.add_argument(
+            positional, 
+            help=f"folder (the {positional!r} setting)"
+        )
+    p.add_argument(
+        "overrides", 
+        nargs="*", 
+        metavar="key=value",
+        help="settings to change, e.g. model.name=resnet50 sae.k=16 optim.lr=3e-4"
+    )
+    p.add_argument(
+        "--config", 
+        help="YAML file with settings to start from"
+    )
     args = p.parse_args(argv[1:])
+
     try:
         cfg = apply_overrides(load_yaml(cls, args.config) if args.config else cls(), args.overrides)
     except (KeyError, ValueError) as e:
         p.error(str(e))
+
     if positional:
         cfg = replace(cfg, **{positional: getattr(args, positional)})
+
     if "out" in to_dict(cfg) and not cfg.out:
         p.error("out=<folder> is required")
+
     return stage, cfg
 
 

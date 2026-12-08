@@ -27,10 +27,10 @@ class ClassifierConfig:
 
     out: str = ""
     dataset: str = "clevr_hans"
-    data_root: str | None = None
+    data_root: str | None = "/home/voigt/share/CLEVR-Hans3"
     classes: list[str] | None = None
     model: VisionModelConfig = field(
-        default_factory=lambda: VisionModelConfig(name="vit_small_patch14_dinov2.lvd142m", pretrained=True))
+        default_factory=lambda: VisionModelConfig(name="vit_small_patch14_reg4_dinov2.lvd142m", pretrained=True))
     epochs: int = 30
     optim: OptimizerConfig = field(default_factory=lambda: OptimizerConfig(name="adamw", lr=1e-3))
     backbone_lr: float = 0.0
