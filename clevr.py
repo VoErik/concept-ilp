@@ -145,11 +145,19 @@ def concept_objects(out, objects, grid):
     return dict(on_object=on_object, values=values, shares=shares)
 
 
-def describe_concepts(stats):
+def describe_concepts(stats, min_on_object=0.5):
     """One description per concept: its most common value per attribute with its share, e.g.
-    ``"large 0.95, gray 0.81, metal 0.55, cube 0.97; 92% on objects"``."""
+    ``"large 0.95, gray 0.81, metal 0.55, cube 0.97; 92% on objects"``.
+
+    The shares come only from a concept's activations on objects, so for a concept mostly off
+    objects (less than ``min_on_object`` of its activations) they say little; such concepts are
+    described as ``"mostly off objects (12% on objects)"``.
+    """
     descriptions = []
     for c in range(len(stats["on_object"])):
+        if stats["on_object"][c] < min_on_object:
+            descriptions.append(f"mostly off objects ({stats['on_object'][c]:.0%} on objects)")
+            continue
         parts = []
         for a in ATTRIBUTES:
             share, v = stats["shares"][a][c].max(0)
