@@ -3,9 +3,8 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 import torch
-from toolbox.data import FileListSource, ImageFolderSource, map_field
-from toolbox.registry import Registry
-from toolbox.torch.data import make_loader
+from toolbox import FileListSource, ImageFolderSource, Registry, map_field
+from toolbox.torch import make_loader
 
 
 class ImageSplit(FileListSource):
@@ -162,7 +161,7 @@ def load_data(name, model, root=None, classes=None, batch_size=64, num_workers=4
 
     Args:
         name (str): Registered dataset name.
-        model (toolbox.torch.models.VisionModel): The classifier; its timm data config gives the
+        model (toolbox.torch.VisionModel): The classifier; its timm data config gives the
             transforms (unless the dataset registered its own) and the normalization.
         root (str, optional): Data folder; defaults to the registered one.
         classes (list[str], optional): Keep only these classes.

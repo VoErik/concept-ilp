@@ -7,18 +7,25 @@ import textwrap
 import torch
 import torch.nn.functional as F
 import yaml
-from toolbox.config import apply_overrides, load_yaml, save_yaml, to_dict
-from toolbox.torch.checkpoint import save_weights
-from toolbox.torch.internals import freeze, unfreeze
-from toolbox.torch.models import create_vision_model
-from toolbox.torch.optim import create_optimizer, create_scheduler
-from toolbox.torch.sae import activation_batches, create_sae, train_sae
-from toolbox.torch.training import Stepper
-from toolbox.torch.utils import get_device, seed_everything
+from toolbox import apply_overrides, from_dict, load_yaml, save_yaml, to_dict
+from toolbox.torch import (
+    Stepper,
+    activation_batches,
+    create_optimizer,
+    create_scheduler,
+    create_sae,
+    create_vision_model,
+    freeze,
+    get_device,
+    save_weights,
+    seed_everything,
+    train_sae,
+    unfreeze,
+)
 
 import clevr  # noqa: F401  (registers clevr_hans)
 from concepts import cache_activations, encode_dataset
-from config import ClassifierConfig, ConceptConfig
+from config import ClassifierConfig, ConceptConfig, Config
 from data import build_split, load_data
 
 def load_classifier(model_dir, dev=None):
@@ -132,22 +139,41 @@ def train_concepts(cfg):
     sae.save(out_dir / "sae.pt", extra={"layer": cfg.layer})
     torch.save(outputs, out_dir / "outputs.pt")
 
+def run_all(cfg):
+    """Run all stages: the classifier to ``out``, the concepts to ``out/concepts``."""
+    out = Path(cfg.out)
+    train_classifier(replace(cfg.classifier, out=str(out)))
+    train_concepts(replace(cfg.concepts, model=str(out), out=str(out / "concepts")))
+
+
+CONFIG = Path(__file__).with_name("config.yaml")
+
 # stage -> (settings, the setting given as the positional argument, stage function)
 STAGES = {
     "classifier": (ClassifierConfig, None, train_classifier),
     "concepts": (ConceptConfig, "model", train_concepts),
+    "all": (Config, None, run_all),
 }
+
+
+def load_settings(stage, path=CONFIG):
+    """A stage's settings from a YAML file: all stages (like ``config.yaml``) or that stage's alone."""
+    cls = STAGES[stage][0]
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    if stage != "all" and stage in raw:
+        raw = raw[stage]
+    return from_dict(cls, raw)
 
 
 def parse_args(argv=None):
     """Parse ``<stage> [folder] [key=value ...] [--config file.yaml]`` into ``(stage, settings)``."""
     argv = sys.argv[1:] if argv is None else list(argv)
     if not argv or argv[0] not in STAGES:
-        print(__doc__)
+        print(f"usage: main.py {{{','.join(STAGES)}}} [folder] [key=value ...] [--config file.yaml]")
         raise SystemExit(0 if argv and argv[0] in ("-h", "--help") else f"stages: {', '.join(STAGES)}")
-    
+
     stage, (cls, positional, _) = argv[0], STAGES[argv[0]]
-    defaults = textwrap.indent(yaml.safe_dump(to_dict(cls()), sort_keys=False), "  ")
+    defaults = textwrap.indent(yaml.safe_dump(to_dict(load_settings(stage)), sort_keys=False), "  ")
 
     p = argparse.ArgumentParser(
         prog=f"main.py {stage}", 
@@ -167,13 +193,14 @@ def parse_args(argv=None):
         help="settings to change, e.g. model.name=resnet50 sae.k=16 optim.lr=3e-4"
     )
     p.add_argument(
-        "--config", 
-        help="YAML file with settings to start from"
+        "--config",
+        default=str(CONFIG),
+        help="YAML file with settings to start from: all stages or this stage's (default: config.yaml)"
     )
     args = p.parse_args(argv[1:])
 
     try:
-        cfg = apply_overrides(load_yaml(cls, args.config) if args.config else cls(), args.overrides)
+        cfg = apply_overrides(load_settings(stage, args.config), args.overrides)
     except (KeyError, ValueError) as e:
         p.error(str(e))
 

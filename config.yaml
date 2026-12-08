@@ -1,0 +1,87 @@
+out: runs/hans3
+classifier:
+  dataset: clevr_hans
+  data_root: /home/voigt/share/CLEVR-Hans3
+  classes: null
+  model:
+    name: vit_small_patch14_reg4_dinov2.lvd142m
+    n_classes: 1000
+    pretrained: true
+    source: auto
+    kwargs: {}
+    use_forward_head: false
+    feature_layer: null
+    checkpoint_path: null
+    input_size: null
+    mean: null
+    std: null
+    interpolation: null
+    crop_pct: null
+  epochs: 30
+  optim:
+    name: adamw
+    lr: 0.001
+    weight_decay: 0.0
+    betas:
+    - 0.9
+    - 0.999
+    eps: 1.0e-08
+    momentum: 0.9
+    nesterov: false
+    no_decay_1d: true
+    no_decay: []
+    layer_decay: null
+    num_layers: null
+    grad_clip_norm: null
+    accumulation_steps: 1
+    schedule:
+      name: constant
+      warmup_steps: 0
+      warmup_init: 0.0
+      min_ratio: 0.0
+      milestones: []
+      gamma: 0.1
+  backbone_lr: 0.0
+  batch_size: 64
+  num_workers: 4
+  seed: 0
+concepts:
+  layer: blocks.10
+  sae:
+    d_in: 0
+    n_latents: 1024
+    activation: topk
+    k: 8
+    l1_coef: 0.0
+    aux_k: 0
+    aux_coef: 0.03125
+    dead_after: 10000000
+    normalize_decoder: true
+    threshold_momentum: 0.99
+    checkpoint_path: null
+  steps: 20000
+  batch_size: 1024
+  optim:
+    name: adam
+    lr: 0.001
+    weight_decay: 0.0
+    betas:
+    - 0.9
+    - 0.999
+    eps: 1.0e-08
+    momentum: 0.9
+    nesterov: false
+    no_decay_1d: true
+    no_decay: []
+    layer_decay: null
+    num_layers: null
+    grad_clip_norm: null
+    accumulation_steps: 1
+    schedule:
+      name: constant
+      warmup_steps: 0
+      warmup_init: 0.0
+      min_ratio: 0.0
+      milestones: []
+      gamma: 0.1
+  seed: 0

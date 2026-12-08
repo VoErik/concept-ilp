@@ -20,7 +20,7 @@ def site_tokens(model, x, layer):
     """The logits and the concept-site tokens of a batch.
 
     Args:
-        model (toolbox.torch.models.VisionModel): The classifier.
+        model (toolbox.torch.VisionModel): The classifier.
         x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
         layer (str): Layer whose output is the concept site.
 
@@ -51,8 +51,8 @@ def encode_dataset(model, sae, loader, layer, device):
     concepts), so only each patch's k strongest concepts are kept.
 
     Args:
-        model (toolbox.torch.models.VisionModel): The classifier.
-        sae (toolbox.torch.sae.SparseAutoencoder): Trained SAE (eval mode).
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE (eval mode).
         loader (DataLoader): Unshuffled loader (`data.Data.loader`); outputs follow its order.
         layer (str): The concept site.
         device (torch.device): Device to run on.

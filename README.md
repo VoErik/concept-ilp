@@ -5,8 +5,8 @@ with every concept shown where it fires in the images. This is the foundation fo
 classifier symbolically; how concepts become rules is left open.
 
 1. **Classifier**: the model to explain, any timm model as a toolbox `VisionModel`
-   (`create_vision_model`; default: frozen DINOv2 ViT-S/14 with a linear head). Images are resized
-   to the model's input size (518 px for DINOv2, a 37 x 37 patch grid).
+   (`create_vision_model`; default: frozen DINOv2 ViT-S/14 with 4 registers and a linear head).
+   Images are resized to the model's input size (518 px for DINOv2, a 37 x 37 patch grid).
 2. **Concepts**: an SAE from the toolbox (`create_sae`; default TopK, 1024 concepts, 8 on per
    patch) trained on the output of one layer of the classifier (`layer`, the *concept site*),
    arranged as one vector per patch (`VisionModel.spatial_tokens`: ViT tokens without the class and
@@ -21,15 +21,26 @@ classifier symbolically; how concepts become rules is left open.
 
 ```bash
 uv sync
-uv run main.py classifier dataset=clevr_hans data_root=/path/to/CLEVR-Hans3 out=runs/hans3
+uv run main.py all                                       # both stages, settings from config.yaml
+uv run main.py all out=runs/hans3_k16 concepts.sae.k=16  # with changes
+```
+
+or one stage at a time (e.g. several SAEs on one classifier):
+
+```bash
+uv run main.py classifier out=runs/hans3
 uv run main.py concepts runs/hans3 out=runs/hans3/k8
 ```
 
-Settings are `key=value` pairs (nested ones dotted, e.g. `model.name=resnet50`, `sae.k=16`,
-`optim.lr=3e-4`; lists as `[a,b]`), or a YAML file with `--config`; `main.py <stage> -h` lists them
-with their defaults (they are defined in `config.py`; the model and the SAE are the toolbox's own
-`VisionModelConfig` and `SAEConfig`). Each stage writes to its own folder, with its settings in
-`config.yaml`: `classifier.safetensors` (the timm model's weights); `sae.pt` and `outputs.pt`.
+The default settings are in `config.yaml`, one section per stage (the schema and its
+documentation are the dataclasses in `config.py`; the model and the SAE are the toolbox's own
+`VisionModelConfig` and `SAEConfig`). Change them there, give another file with `--config` (all
+stages, or one stage's section or settings), or override single settings as `key=value` pairs
+(nested ones dotted, e.g. `classifier.model.name=resnet50` for `all`, `model.name=resnet50` for a
+single stage; lists as `[a,b]`); `main.py <stage> -h` lists the settings in effect. `all` writes the
+classifier to `out` and the concepts to `out/concepts`. Each stage writes to its own folder, with
+its settings in `config.yaml`: `classifier.safetensors` (the timm model's weights); `sae.pt` and
+`outputs.pt`.
 `main.load_classifier` and `main.load_concepts` restore them. Code is documented with Google-style
 docstrings.
 
@@ -68,7 +79,8 @@ its own module (`clevr.py`), which registers its dataset and describes concepts 
 - `main.py`: the stages, and loading their results
 - `concepts.py`: concept-site activations, per-image concept outputs, concept descriptions
 - `data.py`: dataset registry, image splits, loaders (toolbox sources and `make_loader`)
-- `config.py`: the stages' settings
+- `config.py`: the stages' settings (schema and documentation)
+- `config.yaml`: the default settings
 - `clevr.py`: CLEVR-Hans, and what concepts fire on in its scenes
 - `viz.py`: plots for data, predictions and concepts
 - `explain.ipynb`: a concept run, picture by picture
