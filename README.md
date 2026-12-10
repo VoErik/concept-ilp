@@ -85,16 +85,11 @@ its own module (`clevr.py`), which registers its dataset and describes concepts 
 ## Rules (Popper)
 
 `rules.py` learns, per class, rules over the concepts the classifier uses that reproduce its predictions, with
-[Popper](https://github.com/logic-and-learning-lab/Popper) run as a subprocess from its own checkout
-(`rules.ipynb` runs it on a concept run). Popper needs SWI-Prolog 9.1.12 or newer (on Ubuntu:
-`add-apt-repository ppa:swi-prolog/stable && apt install swi-prolog-nox`; on macOS: `brew install swi-prolog`)
-and uv. Clone it next to this repository; its first run sets up its own environment:
-
-```bash
-git clone https://github.com/logic-and-learning-lab/Popper.git ../Popper
-```
-
-Pass the checkout to `rules.run_popper` (or set `POPPER_DIR`).
+[Popper](https://github.com/logic-and-learning-lab/Popper) run as a subprocess
+(`rules.ipynb` runs it on a concept run). Popper needs SWI-Prolog 9.1.12 or newer. If Popper is installed, it is
+found automatically: a `popper` or `popper.py` command on the PATH, or a Python (this one, `python3` or `python`) that can
+import the `popper` package. Otherwise give `rules.run_popper` its checkout (run with `uv run popper.py`), script or
+command, or set the `POPPER` environment variable.
 
 ## Files
 

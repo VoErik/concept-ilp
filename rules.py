@@ -1,6 +1,8 @@
 import os
 import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -189,34 +191,66 @@ def parse_solution(text, k):
     return Rules(k, clauses, score, text)
 
 
-def popper_dir(path=None):
-    """The Popper checkout: ``path`` or the ``POPPER_DIR`` environment variable."""
-    path = path or os.environ.get("POPPER_DIR")
-    if not path or not (Path(path) / "popper.py").exists():
-        raise FileNotFoundError("give the Popper checkout (a folder with popper.py) or set POPPER_DIR")
-    return Path(path)
+POPPER_MAIN = ("from popper.util import Settings, print_prog_score\nfrom popper.loop import popper\n"
+               "settings = Settings.from_args()\nprog, score = popper(settings)\n"
+               "print_prog_score(prog, score, settings, settings.noisy) if prog else print('NO SOLUTION')")
 
 
-def run_popper(folder, k, popper=None, noisy=True, timeout=600, command=None):
+def _has_popper(python):
+    """Whether a Python interpreter can import Popper."""
+    try:
+        return subprocess.run([python, "-c", "import popper.loop"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def popper_command(popper=None):
+    """How to start Popper: ``(command, working folder or None)``; the task folder and options are
+    appended to the command.
+
+    ``popper`` may be a command (a list), a Popper checkout (a folder with ``popper.py``, run with
+    ``uv run popper.py``), a script or an executable. Without it: the ``POPPER`` environment variable
+    (any of these), a ``popper`` or ``popper.py`` executable on the PATH, or a Python interpreter (this
+    one, ``python3`` or ``python``) that can import the installed ``popper`` package.
+    """
+    popper = popper if popper is not None else os.environ.get("POPPER") or os.environ.get("POPPER_DIR")
+    if isinstance(popper, (list, tuple)):
+        return list(popper), None
+    if popper:
+        path = Path(popper).expanduser()
+        if (path / "popper.py").exists():
+            return ["uv", "run", "popper.py"], path
+        if path.is_file():
+            return ([str(path)] if os.access(path, os.X_OK) else [sys.executable, str(path)]), None
+        if shutil.which(str(popper)):
+            return [shutil.which(str(popper))], None
+        raise FileNotFoundError(f"no Popper at {popper!r}")
+    for name in ("popper", "popper.py"):
+        if shutil.which(name):
+            return [shutil.which(name)], None
+    for python in dict.fromkeys(filter(None, [sys.executable, shutil.which("python3"), shutil.which("python")])):
+        if _has_popper(python):
+            return [python, "-c", POPPER_MAIN], None
+    raise FileNotFoundError("Popper not found: install it (importable as `popper`), put `popper` on the PATH, "
+                            "or give its checkout, script or command (or set POPPER)")
+
+
+def run_popper(folder, k, popper=None, noisy=True, timeout=600):
     """Run Popper on a task folder in a subprocess and parse its program.
 
     Args:
         folder (str | Path): Task folder (`write_task`); Popper's output is saved as ``popper.log``.
         k (int): The class.
-        popper (str | Path, optional): Popper checkout (see `popper_dir`); run with ``uv run popper.py``.
+        popper (str | Path | Sequence[str], optional): Where Popper is (see `popper_command`);
+            found automatically if it is installed.
         noisy (bool): Learn from noisy examples (minimum description length).
         timeout (float): Popper's time limit in seconds (it then returns its best program).
-        command (Sequence[str], optional): Command to run instead of ``uv run popper.py`` (the task
-            folder and options are appended), e.g. ``["python", "/path/popper.py"]``.
 
     Returns:
         Rules: The program (``found`` is False if Popper found none).
     """
     folder = Path(folder).resolve()
-    cwd = None
-    if command is None:
-        cwd = popper_dir(popper)
-        command = ["uv", "run", "popper.py"]
+    command, cwd = popper_command(popper)
     args = [*command, str(folder), "--timeout", str(timeout), *(["--noisy"] if noisy else [])]
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout + 300)
     log = result.stdout + result.stderr
