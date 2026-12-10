@@ -391,13 +391,49 @@ def _replace_tokens(model, activation, tokens):
     return tokens.reshape(b, h, w, d).permute(0, 3, 1, 2)
 
 
-@torch.no_grad()
-def ablate_concepts(model, sae, x, layer, concepts):
-    """The class probabilities with ``concepts`` removed from every patch at the concept site.
+def mean_activations(out, n_concepts):
+    """Every concept's mean activation over all patches of a split, ``[n_concepts]`` (0 where off;
+    from `encode_dataset` output, which keeps all of a TopK SAE's active concepts)."""
+    on = out["patch_val"] > 0
+    total = torch.zeros(n_concepts).index_add_(0, out["patch_idx"][on].long(), out["patch_val"][on].float())
+    return total / (out["patch_idx"].shape[0] * out["patch_idx"].shape[1])
 
-    Each patch token loses the concepts' part of its SAE reconstruction (``z[c] * W_dec[c]``); the
-    rest of the token, including what the SAE does not reconstruct, stays, and so do the class and
-    register tokens.
+
+def concept_edit(model, sae, concepts, values=None):
+    """An edit for `toolbox.torch.VisionModel.intervene` at the concept site that sets ``concepts``
+    to fixed activations in every patch.
+
+    Each patch token changes by ``(v[c] - z[c]) * W_dec[c]`` per concept: its part of the SAE
+    reconstruction is replaced, while the rest of the token, including what the SAE does not
+    reconstruct, stays, and so do the class and register tokens.
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        concepts (Sequence[int]): Concepts to set.
+        values (torch.Tensor, optional): ``[n_concepts]`` activation per concept, e.g. its mean
+            (`mean_activations`); None sets them to 0 (removes them).
+
+    Returns:
+        callable: Maps the site's activation to the edited one.
+    """
+    index = torch.as_tensor(list(concepts), dtype=torch.long, device=sae.W_dec.device)
+    target = None if values is None else torch.as_tensor(values, device=sae.W_dec.device).float()[index]
+
+    @torch.no_grad()
+    def edit(activation):
+        tokens, _ = model.spatial_tokens(activation)
+        z = sae.encode(tokens)[..., index]
+        change = (z if target is None else z - target.to(z.dtype)) @ sae.W_dec[index]
+        return _replace_tokens(model, activation, tokens - change.to(tokens.dtype))
+
+    return edit
+
+
+@torch.no_grad()
+def ablate_concepts(model, sae, x, layer, concepts, values=None):
+    """The class probabilities with ``concepts`` removed (or set to ``values``) in every patch at
+    the concept site (see `concept_edit`).
 
     Args:
         model (toolbox.torch.VisionModel): The classifier.
@@ -405,6 +441,8 @@ def ablate_concepts(model, sae, x, layer, concepts):
         x (torch.Tensor): ``[B, 3, H, W]`` normalized images.
         layer (str): The concept site.
         concepts (Sequence[int]): Concepts to remove; none gives the unchanged probabilities.
+        values (torch.Tensor, optional): ``[n_concepts]`` activations to set them to instead of 0,
+            e.g. their means (mean ablation).
 
     Returns:
         torch.Tensor: ``[B, classes]`` probabilities.
@@ -412,14 +450,8 @@ def ablate_concepts(model, sae, x, layer, concepts):
     model.eval()
     sae.eval()
     x = x.to(next(model.parameters()).device)
-    index = torch.as_tensor(list(concepts), dtype=torch.long, device=x.device)
-
-    def edit(activation):
-        tokens, _ = model.spatial_tokens(activation)
-        removed = sae.encode(tokens)[..., index] @ sae.W_dec[index]
-        return _replace_tokens(model, activation, tokens - removed)
-
-    with model.intervene({layer: edit} if len(index) else {}):
+    edits = {layer: concept_edit(model, sae, concepts, values)} if len(concepts) else {}
+    with model.intervene(edits):
         return model(x).softmax(-1)
 
 
