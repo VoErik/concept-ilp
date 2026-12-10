@@ -101,6 +101,6 @@ environment. It needs SWI-Prolog 9.1.12 or newer on the system (`swipl --version
 - `clevr.py`: CLEVR-Hans, and what concepts fire on in its scenes
 - `viz.py`: plots for data, predictions and concepts
 - `explore.py`: one image at a time in a notebook: prediction, concepts, where they are, (mean) ablation
-- `rules.py`: Popper tasks from concept presence, rules per class, fidelity to the classifier, causal check of the rules
+- `rules.py`: Popper tasks from concept presence and from interventions (a concept removed, the new prediction), rules per class, fidelity to the classifier, causal check of the rules
 - `rules.ipynb`: rules for a concept run
 - `explain.ipynb`: a concept run, picture by picture

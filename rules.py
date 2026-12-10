@@ -1,12 +1,13 @@
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
 
-from concepts import group_ablation
+from concepts import ablate_concepts, group_ablation
 
 LITERAL = re.compile(r"(\w+)\(([^()]*)\)")
 TIMESTAMP = re.compile(r"^\s*\d+(\.\d+)?s\s+")
@@ -142,6 +143,22 @@ class Rules:
             return [concept]
         return sorted({c for body in self.rules(name) for p in body for c in self.concepts(p)})
 
+    def alternatives(self, name=None):
+        """Families of alternatives among the rules of a predicate (default: the class): literals that
+        complete the same other literals, e.g. ``c4, c1`` / ``c4, c2`` / ``c4, c3`` give
+        ``((c4,), [c1, c2, c3])``. Like an invented predicate, a family is a disjunction.
+
+        Returns:
+            list[tuple[tuple[str, ...], list[str]]]: ``(shared literals, alternatives)``, two or more
+            alternatives each.
+        """
+        families = {}
+        for body in self.rules(name):
+            for literal in body:
+                rest = tuple(sorted(p for p in body if p != literal))
+                families.setdefault(rest, set()).add(literal)
+        return [(rest, sorted(members)) for rest, members in families.items() if len(members) > 1]
+
     def holds(self, facts, name=None):
         """Where a predicate (default: the class) holds, ``[N]`` bool.
 
@@ -242,6 +259,108 @@ def learn_rules(folder, present, concepts, predictions, k, popper=None, noisy=Tr
     return run_popper(folder, k, popper, noisy, timeout)
 
 
+def learn_rule_sets(folder, present, concepts, predictions, classes, popper=None, noisy=True, timeout=600,
+                    parallel=True, **task):
+    """`learn_rules` for several classes, each in ``folder/class<k>``; with ``parallel`` the Popper
+    runs are concurrent.
+
+    Returns:
+        dict[int, Rules]: Rules per class.
+    """
+    def learn(k):
+        return learn_rules(Path(folder) / head_name(k), present, concepts, predictions, k, popper, noisy, timeout,
+                           **task)
+
+    classes = list(classes)
+    if not parallel:
+        return {k: learn(k) for k in classes}
+    with ThreadPoolExecutor(len(classes)) as pool:
+        return dict(zip(classes, pool.map(learn, classes)))
+
+
+@torch.no_grad()
+def interventions(model, sae, images, layer, present, concepts, indices, values=None, batch_size=64):
+    """The classifier's predictions with one concept removed: for every image of ``indices`` and every
+    concept present in it, the prediction with that concept removed from all patches
+    (`concepts.ablate_concepts`).
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        images (callable): Maps a list of image indices to ``[n, 3, H, W]`` normalized images (e.g.
+            ``lambda idx: data.images("train", idx)``).
+        layer (str): The concept site.
+        present (torch.Tensor): ``[N, len(concepts)]`` bool (`presence`) on the split of ``images``.
+        concepts (Sequence[int]): The concepts, the columns of ``present``.
+        indices (Sequence[int]): Images to intervene on.
+        values (torch.Tensor, optional): ``[n_concepts]`` activations to set the concept to instead
+            of 0 (e.g. its mean, see `concepts.mean_activations`).
+        batch_size (int): Images per forward pass.
+
+    Returns:
+        dict: Per intervention ``image`` (index in the split), ``concept`` (column of ``present``)
+        and ``prediction`` (class), each ``[M]``.
+    """
+    indices = torch.as_tensor(list(indices), dtype=torch.long)
+    image, column, prediction = [], [], []
+    for start in range(0, len(indices), batch_size):
+        batch = indices[start:start + batch_size]
+        x = images(batch.tolist())
+        for j, c in enumerate(concepts):
+            on = present[batch, j]
+            if not on.any():
+                continue
+            probs = ablate_concepts(model, sae, x[on], layer, [c], values)
+            image.append(batch[on])
+            column.append(torch.full((int(on.sum()),), j))
+            prediction.append(probs.argmax(-1).cpu())
+    empty = torch.zeros(0, dtype=torch.long)
+    return {"image": torch.cat(image) if image else empty, "concept": torch.cat(column) if column else empty,
+            "prediction": torch.cat(prediction) if prediction else empty}
+
+
+def with_interventions(present, predictions, indices, inter):
+    """Examples for Popper from images and interventions on them: the images of ``indices`` as they
+    are, then one example per intervention, with the removed concept absent and the classifier's
+    prediction after removing it.
+
+    Args:
+        present (torch.Tensor): ``[N, C]`` bool presence on the split.
+        predictions (torch.Tensor): ``[N]`` predicted classes.
+        indices (Sequence[int]): The images.
+        inter (dict): `interventions` output on these images.
+
+    Returns:
+        tuple: ``(present [M, C], predictions [M], intervened [M] bool)``.
+    """
+    indices = torch.as_tensor(list(indices), dtype=torch.long)
+    edited = present[inter["image"]].clone()
+    edited[torch.arange(len(edited)), inter["concept"]] = False
+    return (torch.cat([present[indices], edited]), torch.cat([predictions[indices], inter["prediction"]]),
+            torch.cat([torch.zeros(len(indices), dtype=torch.bool), torch.ones(len(edited), dtype=torch.bool)]))
+
+
+def necessity(inter, predictions, concepts, n_classes):
+    """Per concept and class, how often removing the concept changes a prediction of that class:
+    ``[len(concepts), classes]`` share (NaN where it was never removed from such an image).
+
+    Args:
+        inter (dict): `interventions` output.
+        predictions (torch.Tensor): ``[N]`` predicted classes of the unedited images.
+        concepts (Sequence[int]): The concepts.
+        n_classes (int): Number of classes.
+    """
+    before = predictions[inter["image"]]
+    changed = (inter["prediction"] != before).float()
+    result = torch.full((len(concepts), n_classes), float("nan"))
+    for j in range(len(concepts)):
+        for k in range(n_classes):
+            mask = (inter["concept"] == j) & (before == k)
+            if mask.any():
+                result[j, k] = changed[mask].mean()
+    return result
+
+
 def facts_of(present, concepts):
     """``{concept: [N] bool}`` from a `presence` matrix."""
     return {c: present[:, j] for j, c in enumerate(concepts)}
@@ -277,7 +396,8 @@ def agreement(rule_sets, facts, predictions, labels=None):
         ``none``, ``fired`` (``[N, classes]`` bool) and, with labels, ``rules_accuracy`` (only
         the true class fires) and ``classifier_accuracy``.
     """
-    n_classes = max(max(rule_sets) + 1, int(predictions.max()) + 1, int(labels.max()) + 1 if labels is not None else 0)
+    n_classes = max(max(rule_sets) + 1, int(predictions.max()) + 1 if len(predictions) else 0,
+                    int(labels.max()) + 1 if labels is not None and len(labels) else 0)
     fired = torch.zeros(len(predictions), n_classes, dtype=torch.bool)
     for k, rules in rule_sets.items():
         fired[:, k] = rules.holds(facts)
@@ -296,7 +416,8 @@ def causal_check(model, sae, images, layer, rules, facts, predictions, n_images=
     """Test each rule of a class on the classifier: on images the rule covers and the classifier
     predicts as the class, remove the concepts of its body literals alone, in pairs and together
     (`concepts.group_ablation`). Each invented predicate is tested the same way, with its member
-    concepts as the groups.
+    concepts as the groups, and so is each family of alternatives (`Rules.alternatives`), on the
+    images covered by any of its rules.
 
     If the rule is a conjunction the model uses, removing any one literal breaks the prediction; if
     an invented predicate is a group of alternatives, removing one member does not, all members do.
@@ -332,6 +453,19 @@ def causal_check(model, sae, images, layer, rules, facts, predictions, n_images=
             f"{head} = " + " | ".join(name for name, _ in groups)
         if head != rules.head and any(t["rule"] == text for t in tests):
             continue
+        results = group_ablation(model, sae, images(idx), layer, [g for _, g in groups], rules.k, batch_size) \
+            if idx else []
+        tests.append({"rule": text, "k": rules.k, "groups": groups, "images": len(idx), "results": results})
+    for rest, members in rules.alternatives():
+        covered = torch.zeros(len(predictions), dtype=torch.bool)
+        for member in members:
+            clause = torch.ones(len(predictions), dtype=torch.bool)
+            for p in (*rest, member):
+                clause &= rules.holds(facts, p)
+            covered |= clause
+        idx = (covered & (predictions == rules.k)).nonzero().flatten()[:n_images].tolist()
+        groups = [(member, rules.concepts(member)) for member in members]
+        text = (f"{', '.join(rest)} with one of " if rest else "one of ") + " | ".join(members)
         results = group_ablation(model, sae, images(idx), layer, [g for _, g in groups], rules.k, batch_size) \
             if idx else []
         tests.append({"rule": text, "k": rules.k, "groups": groups, "images": len(idx), "results": results})
