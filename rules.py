@@ -1,6 +1,4 @@
-import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -196,43 +194,10 @@ POPPER_MAIN = ("from popper.util import Settings, print_prog_score\nfrom popper.
                "print_prog_score(prog, score, settings, settings.noisy) if prog else print('NO SOLUTION')")
 
 
-def _has_popper(python):
-    """Whether a Python interpreter can import Popper."""
-    try:
-        return subprocess.run([python, "-c", "import popper.loop"], capture_output=True, timeout=60).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
 def popper_command(popper=None):
-    """How to start Popper: ``(command, working folder or None)``; the task folder and options are
-    appended to the command.
-
-    ``popper`` may be a command (a list), a Popper checkout (a folder with ``popper.py``, run with
-    ``uv run popper.py``), a script or an executable. Without it: the ``POPPER`` environment variable
-    (any of these), a ``popper`` or ``popper.py`` executable on the PATH, or a Python interpreter (this
-    one, ``python3`` or ``python``) that can import the installed ``popper`` package.
-    """
-    popper = popper if popper is not None else os.environ.get("POPPER") or os.environ.get("POPPER_DIR")
-    if isinstance(popper, (list, tuple)):
-        return list(popper), None
-    if popper:
-        path = Path(popper).expanduser()
-        if (path / "popper.py").exists():
-            return ["uv", "run", "popper.py"], path
-        if path.is_file():
-            return ([str(path)] if os.access(path, os.X_OK) else [sys.executable, str(path)]), None
-        if shutil.which(str(popper)):
-            return [shutil.which(str(popper))], None
-        raise FileNotFoundError(f"no Popper at {popper!r}")
-    for name in ("popper", "popper.py"):
-        if shutil.which(name):
-            return [shutil.which(name)], None
-    for python in dict.fromkeys(filter(None, [sys.executable, shutil.which("python3"), shutil.which("python")])):
-        if _has_popper(python):
-            return [python, "-c", POPPER_MAIN], None
-    raise FileNotFoundError("Popper not found: install it (importable as `popper`), put `popper` on the PATH, "
-                            "or give its checkout, script or command (or set POPPER)")
+    """The command that starts Popper (the task folder and options are appended): ``popper`` if
+    given, else the ``popper`` package of this Python environment (a dependency of this project)."""
+    return list(popper) if popper is not None else [sys.executable, "-c", POPPER_MAIN]
 
 
 def run_popper(folder, k, popper=None, noisy=True, timeout=600):
@@ -241,8 +206,7 @@ def run_popper(folder, k, popper=None, noisy=True, timeout=600):
     Args:
         folder (str | Path): Task folder (`write_task`); Popper's output is saved as ``popper.log``.
         k (int): The class.
-        popper (str | Path | Sequence[str], optional): Where Popper is (see `popper_command`);
-            found automatically if it is installed.
+        popper (Sequence[str], optional): Command that starts Popper (see `popper_command`).
         noisy (bool): Learn from noisy examples (minimum description length).
         timeout (float): Popper's time limit in seconds (it then returns its best program).
 
@@ -250,9 +214,8 @@ def run_popper(folder, k, popper=None, noisy=True, timeout=600):
         Rules: The program (``found`` is False if Popper found none).
     """
     folder = Path(folder).resolve()
-    command, cwd = popper_command(popper)
-    args = [*command, str(folder), "--timeout", str(timeout), *(["--noisy"] if noisy else [])]
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout + 300)
+    args = [*popper_command(popper), str(folder), "--timeout", str(timeout), *(["--noisy"] if noisy else [])]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 300)
     log = result.stdout + result.stderr
     (folder / "popper.log").write_text(log)
     if result.returncode != 0:

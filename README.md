@@ -85,11 +85,10 @@ its own module (`clevr.py`), which registers its dataset and describes concepts 
 ## Rules (Popper)
 
 `rules.py` learns, per class, rules over the concepts the classifier uses that reproduce its predictions, with
-[Popper](https://github.com/logic-and-learning-lab/Popper) run as a subprocess
-(`rules.ipynb` runs it on a concept run). Popper needs SWI-Prolog 9.1.12 or newer. If Popper is installed, it is
-found automatically: a `popper` or `popper.py` command on the PATH, or a Python (this one, `python3` or `python`) that can
-import the `popper` package. Otherwise give `rules.run_popper` its checkout (run with `uv run popper.py`), script or
-command, or set the `POPPER` environment variable.
+[Popper](https://github.com/logic-and-learning-lab/Popper) (`rules.ipynb` runs it on a concept run). Popper is a
+dependency of this project (installed by `uv sync`, pinned in `uv.lock`) and runs as a subprocess in the project's
+environment. It needs SWI-Prolog 9.1.12 or newer on the system (`swipl --version`; Ubuntu:
+`ppa:swi-prolog/stable`, macOS: `brew install swi-prolog`, or `conda install -c conda-forge swi-prolog`).
 
 ## Files
 

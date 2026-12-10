@@ -3,11 +3,12 @@ name = "concept-ilp"
 version = "0.1.0"
 description = "Concepts of a trained image classifier: an SAE on its patch activations, shown in the images"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     "jupyter>=1.1.1",
     "matplotlib>=3.11.2",
     "pillow",
+    "popper",
     "pyyaml",
     "timm>=1.0.31",
     # models, data loading, optimizers, checkpoints, configs and the SAE; uv.lock pins the commit
@@ -17,4 +18,7 @@ dependencies = [
     "torch>=2.15.0",
     "tqdm>=4.70.1",
 ]
+
+[tool.uv.sources]
+popper = { git = "https://github.com/logic-and-learning-lab/Popper.git" }
 
