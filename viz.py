@@ -251,6 +251,40 @@ def show_active_concepts(dataset, out, index, top=8, mean=IMAGENET_MEAN, std=IMA
                        maps=maps)
 
 
+def show_concept_maps(image, grads, concepts, i=0, header=None, suptitle=None, mean=IMAGENET_MEAN, std=IMAGENET_STD,
+                      ncols=8, descriptions=None, class_names=None):
+    """Plot an image with its total positive attribution per patch, then where each concept is on.
+
+    Args:
+        image (torch.Tensor): ``[3, H, W]`` normalized image.
+        grads (dict): `concepts.concept_gradients` output for a batch containing the image.
+        concepts (Sequence[int]): Concepts to show, one panel each.
+        i (int): The image in the batch of ``grads``.
+        header (str, optional): First line of the first panel's title.
+        suptitle (str, optional): Figure title.
+        mean (Sequence[float]): Normalization mean.
+        std (Sequence[float]): Normalization std.
+        ncols (int): Panels per row.
+        descriptions (Sequence[str], optional): Per concept a description for its panel title.
+        class_names (Sequence[str], optional): Class names.
+
+    Returns:
+        matplotlib.figure.Figure: Titles give the class whose gradient is used and each concept's
+        activation (strongest patch) and attribution (summed over the patches).
+    """
+    ranked = gradient_concepts(grads, i, top=0)
+    rows, cols = grads["grid"]
+    target = int(grads["target"][i])
+    prob = grads["logits"][i].softmax(-1)[target].item()
+    images = denormalize(image[None], mean, std).expand(len(concepts) + 1, -1, -1, -1)
+    titles = [(f"{header}\n" if header else "") + f"gradient of {_label(target, class_names)} (p={prob:.2f})"]
+    titles += [f"c{c} act {ranked['strength'][c]:.2f} attr {ranked['attribution'][c]:+.3g}"
+               + (f": {descriptions[c]}" if descriptions is not None else "") for c in concepts]
+    maps = [grads["attribution"][i].clamp(min=0).sum(-1).view(rows, cols)]
+    maps += [grads["latents"][i][:, c].view(rows, cols) for c in concepts]
+    return show_images(images, titles, ncols=ncols, suptitle=suptitle, maps=maps)
+
+
 def show_gradient_concepts(dataset, grads, index, i=0, top=7, mean=IMAGENET_MEAN, std=IMAGENET_STD, ncols=8,
                            descriptions=None):
     """Plot one image's active concepts that the gradient of its class points to, where they are on.
@@ -267,26 +301,16 @@ def show_gradient_concepts(dataset, grads, index, i=0, top=7, mean=IMAGENET_MEAN
         descriptions (Sequence[str], optional): Per concept a description for its panel title.
 
     Returns:
-        matplotlib.figure.Figure: The image with the total positive attribution per patch, then one
-        panel per concept with its activations; titles give its activation (strongest patch) and
-        attribution (summed over the patches).
+        matplotlib.figure.Figure: See `show_concept_maps`.
     """
     image, label = dataset[int(index)]
     classes = getattr(dataset, "classes", None)
     ranked = gradient_concepts(grads, i, top=max(top, 20))
-    shown = ranked["both"][:top]
-    rows, cols = grads["grid"]
-    target = int(grads["target"][i])
-    prob = grads["logits"][i].softmax(-1)[target].item()
-    images = denormalize(image[None], mean, std).expand(len(shown) + 1, -1, -1, -1)
-    titles = [f"image {index} | {_label(int(label), classes)}\ngradient of {_label(target, classes)} (p={prob:.2f})"]
-    titles += [f"c{c} act {ranked['strength'][c]:.2f} attr {ranked['attribution'][c]:+.3g}"
-               + (f": {descriptions[c]}" if descriptions is not None else "") for c in shown]
-    maps = [grads["attribution"][i].clamp(min=0).sum(-1).view(rows, cols)]
-    maps += [grads["latents"][i][:, c].view(rows, cols) for c in shown]
+    target = _label(int(grads["target"][i]), classes)
     title = (f"Image {index}: {len(ranked['both'])} of the {len(ranked['gradient'])} concepts the gradient of "
-             f"{_label(target, classes)} points to most are on ({len(ranked['active'])} on in all)")
-    return show_images(images, titles, ncols=ncols, suptitle=title, maps=maps)
+             f"{target} points to most are on ({len(ranked['active'])} on in all)")
+    return show_concept_maps(image, grads, ranked["both"][:top], i, f"image {index} | {_label(int(label), classes)}",
+                             title, mean, std, ncols, descriptions, classes)
 
 
 def show_bars(groups, series, title=None, ylabel=None, reference=None, reference_label="chance", ylim=(0, 1),

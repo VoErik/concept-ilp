@@ -84,11 +84,13 @@ its own module (`clevr.py`), which registers its dataset and describes concepts 
 
 ## Files
 
-- `main.py`: the stages, and loading their results
+- `main.py`: the command line of the stages
+- `utils.py`: the stages, and loading their results
 - `concepts.py`: concept-site activations, per-image concept outputs, concept descriptions
 - `data.py`: dataset registry, image splits, loaders (toolbox sources and `make_loader`)
 - `config.py`: the stages' settings (schema and documentation)
 - `config.yaml`: the default settings
 - `clevr.py`: CLEVR-Hans, and what concepts fire on in its scenes
 - `viz.py`: plots for data, predictions and concepts
+- `explore.py`: one image at a time in a notebook: prediction, concepts, where they are, (mean) ablation
 - `explain.ipynb`: a concept run, picture by picture
