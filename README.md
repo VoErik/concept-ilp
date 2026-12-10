@@ -103,5 +103,5 @@ environment. It needs SWI-Prolog 9.1.12 or newer on the system (`swipl --version
 - `explore.py`: one image at a time in a notebook: prediction, concepts, where they are, (mean) ablation
 - `rules.py`: Popper tasks from concept presence and from interventions (a concept removed, the new prediction), rules per class, fidelity to the classifier, causal check of the rules
 - `rules.ipynb`: rules for a concept run
-- `units.ipynb`: which unit carries the classifier's evidence: removing latents, single objects (CLEVR boxes, as a check only), all objects, the background, or everything
+- `units.ipynb`: which unit carries the classifier's evidence: removing latents, single objects (CLEVR boxes, as a check only), all objects, the background, or everything; whether a class is the default without evidence; whether the top latents or single objects are sufficient; how far an object reaches beyond its box
 - `explain.ipynb`: a concept run, picture by picture
