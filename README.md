@@ -104,4 +104,6 @@ environment. It needs SWI-Prolog 9.1.12 or newer on the system (`swipl --version
 - `rules.py`: Popper tasks from concept presence and from interventions (a concept removed, the new prediction), rules per class, fidelity to the classifier, causal check of the rules
 - `rules.ipynb`: rules for a concept run
 - `units.ipynb`: which unit carries the classifier's evidence: removing latents, single objects (CLEVR boxes, as a check only), all objects, the background, or everything; whether a class is the default without evidence; whether the top latents or single objects are sufficient; how far an object reaches beyond its box
+- `regions.py`: regions of an image from the SAE codes alone (foreground by how common a patch's code is, then connected patches with similar codes), and a check against annotated boxes
+- `regions.ipynb`: regions for a concept run, checked against the CLEVR boxes and against the classifier (removing a region vs removing an object)
 - `explain.ipynb`: a concept run, picture by picture

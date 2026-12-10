@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn.functional as F
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+from matplotlib.patches import Patch, Rectangle
 
 from concepts import active_concepts, gradient_concepts, patch_map
 
@@ -404,5 +404,49 @@ def show_shares(shares, values, rows, row_labels=None, title=None):
     for spine in ax.spines.values():
         spine.set_visible(False)
     ax.set_title(title or "", color=TEXT, loc="left", pad=26)
+    plt.close(fig)
+    return fig
+
+
+def show_regions(images, regions, grid, boxes=None, titles=None, ncols=4, size=3.0, image_size=(480, 320)):
+    """Plot images with their regions in colour and, optionally, annotated boxes.
+
+    Args:
+        images (torch.Tensor): ``[B, C, H, W]`` images in ``[0, 1]``.
+        regions (Sequence[torch.Tensor]): Per image ``[R]`` long, the patch's region or -1
+            (`regions.find_regions`).
+        grid (tuple[int, int]): Patch grid ``(rows, cols)``.
+        boxes (Sequence[list], optional): Per image boxes ``[x, y, w, h]`` in the original image's
+            pixels, drawn as white rectangles.
+        titles (Sequence[str], optional): One title per image.
+        ncols (int): Images per row.
+        size (float): Size of each image in inches.
+        image_size (tuple[int, int]): The original image's ``(width, height)``, to scale the boxes.
+
+    Returns:
+        matplotlib.figure.Figure: The figure.
+    """
+    n = len(images)
+    ncols = max(1, min(ncols, n))
+    nrows = math.ceil(n / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * size, nrows * (size + 0.5)), squeeze=False,
+                             layout="constrained")
+    colors = plt.get_cmap("tab20")
+    for i, ax in enumerate(axes.flat):
+        ax.axis("off")
+        if i >= n:
+            continue
+        _, h, w = images[i].shape
+        ax.imshow(images[i].permute(1, 2, 0).numpy())
+        ids = regions[i].view(*grid)
+        shade = torch.zeros(*grid, 4)
+        for m in range(int(ids.max()) + 1):
+            shade[ids == m] = torch.tensor([*colors(m % 20)[:3], 0.55], dtype=shade.dtype)
+        ax.imshow(shade.numpy(), extent=(0, w, h, 0), interpolation="nearest")
+        for x, y, bw, bh in (boxes[i] if boxes is not None else []):
+            sx, sy = w / image_size[0], h / image_size[1]
+            ax.add_patch(Rectangle((x * sx, y * sy), bw * sx, bh * sy, fill=False, ec="white", lw=1.0))
+        if titles is not None:
+            ax.set_title(_wrap(titles[i]), fontsize=8)
     plt.close(fig)
     return fig
