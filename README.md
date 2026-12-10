@@ -82,6 +82,20 @@ CLEVR-Hans3 images x 1,369 DINOv2 patches x 384 dimensions is about 9.5 GB.
 Datasets are registered by name in `data.py` (`register_dataset`); dataset-specific code lives in
 its own module (`clevr.py`), which registers its dataset and describes concepts by its annotations.
 
+## Rules (Popper)
+
+`rules.py` learns, per class, rules over the concepts the classifier uses that reproduce its predictions, with
+[Popper](https://github.com/logic-and-learning-lab/Popper) run as a subprocess from its own checkout
+(`rules.ipynb` runs it on a concept run). Popper needs SWI-Prolog 9.1.12 or newer (on Ubuntu:
+`add-apt-repository ppa:swi-prolog/stable && apt install swi-prolog-nox`; on macOS: `brew install swi-prolog`)
+and uv. Clone it next to this repository; its first run sets up its own environment:
+
+```bash
+git clone https://github.com/logic-and-learning-lab/Popper.git ../Popper
+```
+
+Pass the checkout to `rules.run_popper` (or set `POPPER_DIR`).
+
 ## Files
 
 - `main.py`: the command line of the stages
@@ -93,4 +107,6 @@ its own module (`clevr.py`), which registers its dataset and describes concepts 
 - `clevr.py`: CLEVR-Hans, and what concepts fire on in its scenes
 - `viz.py`: plots for data, predictions and concepts
 - `explore.py`: one image at a time in a notebook: prediction, concepts, where they are, (mean) ablation
+- `rules.py`: Popper tasks from concept presence, rules per class, fidelity to the classifier, causal check of the rules
+- `rules.ipynb`: rules for a concept run
 - `explain.ipynb`: a concept run, picture by picture
