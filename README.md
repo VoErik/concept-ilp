@@ -88,7 +88,8 @@ its own module (`clevr.py`), which registers its dataset and describes concepts 
 [Popper](https://github.com/logic-and-learning-lab/Popper) run as a subprocess
 (`rules.ipynb` runs it on a concept run). Popper needs SWI-Prolog 9.1.12 or newer. If Popper is installed, it is
 found automatically: a `popper` or `popper.py` command on the PATH, or a Python (this one, `python3` or `python`) that can
-import the `popper` package. Otherwise give `rules.run_popper` its checkout (run with `uv run popper.py`), script or
+import the `popper` package (a `popper` command is used only if it is this Popper; another program of that
+name, e.g. the container workflow tool, is skipped). Otherwise give `rules.run_popper` its checkout (run with `uv run popper.py`), script or
 command, or set the `POPPER` environment variable.
 
 ## Files

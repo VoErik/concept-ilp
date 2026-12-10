@@ -204,6 +204,16 @@ def _has_popper(python):
         return False
 
 
+def _is_ilp_popper(command):
+    """Whether a command is the ILP system Popper (its help lists ``--noisy``), not another program
+    called popper."""
+    try:
+        result = subprocess.run([*command, "--help"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--noisy" in result.stdout + result.stderr
+
+
 def popper_command(popper=None):
     """How to start Popper: ``(command, working folder or None)``; the task folder and options are
     appended to the command.
@@ -211,28 +221,38 @@ def popper_command(popper=None):
     ``popper`` may be a command (a list), a Popper checkout (a folder with ``popper.py``, run with
     ``uv run popper.py``), a script or an executable. Without it: the ``POPPER`` environment variable
     (any of these), a ``popper`` or ``popper.py`` executable on the PATH, or a Python interpreter (this
-    one, ``python3`` or ``python``) that can import the installed ``popper`` package.
+    one, ``python3`` or ``python``) that can import the installed ``popper`` package. Commands other
+    than a checkout are checked to be the ILP system Popper, not another program of that name.
     """
     popper = popper if popper is not None else os.environ.get("POPPER") or os.environ.get("POPPER_DIR")
     if isinstance(popper, (list, tuple)):
-        return list(popper), None
+        return _checked(list(popper)), None
     if popper:
         path = Path(popper).expanduser()
         if (path / "popper.py").exists():
             return ["uv", "run", "popper.py"], path
         if path.is_file():
-            return ([str(path)] if os.access(path, os.X_OK) else [sys.executable, str(path)]), None
+            return _checked([str(path)] if os.access(path, os.X_OK) else [sys.executable, str(path)]), None
         if shutil.which(str(popper)):
-            return [shutil.which(str(popper))], None
+            return _checked([shutil.which(str(popper))]), None
         raise FileNotFoundError(f"no Popper at {popper!r}")
     for name in ("popper", "popper.py"):
-        if shutil.which(name):
+        if shutil.which(name) and _is_ilp_popper([shutil.which(name)]):
             return [shutil.which(name)], None
     for python in dict.fromkeys(filter(None, [sys.executable, shutil.which("python3"), shutil.which("python")])):
         if _has_popper(python):
             return [python, "-c", POPPER_MAIN], None
-    raise FileNotFoundError("Popper not found: install it (importable as `popper`), put `popper` on the PATH, "
-                            "or give its checkout, script or command (or set POPPER)")
+    raise FileNotFoundError("the ILP system Popper (github.com/logic-and-learning-lab/Popper) was not found: give "
+                            "its checkout, script or command (or set POPPER), or install it so that a Python can "
+                            "import `popper.loop`")
+
+
+def _checked(command):
+    """``command`` if it is the ILP system Popper, else a FileNotFoundError."""
+    if not _is_ilp_popper(command):
+        raise FileNotFoundError(f"{' '.join(command)} is not the ILP system Popper "
+                                "(github.com/logic-and-learning-lab/Popper): its --help does not list --noisy")
+    return command
 
 
 def run_popper(folder, k, popper=None, noisy=True, timeout=600):
