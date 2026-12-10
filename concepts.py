@@ -455,6 +455,52 @@ def ablate_concepts(model, sae, x, layer, concepts, values=None):
         return model(x).softmax(-1)
 
 
+def region_edit(model, sae, patches=None, latents=None, keep_error=True):
+    """An edit for `toolbox.torch.VisionModel.intervene` at the concept site that removes concepts in
+    some patches.
+
+    Args:
+        model (toolbox.torch.VisionModel): The classifier.
+        sae (toolbox.torch.SparseAutoencoder): Trained SAE.
+        patches (torch.Tensor, optional): ``[B, R]`` bool, the patches to edit per image; None for all.
+        latents (torch.Tensor, optional): ``[n_concepts]`` or ``[B, n_concepts]`` bool, the concepts to
+            remove; None for all. Only with ``keep_error``.
+        keep_error (bool): Keep what the SAE does not reconstruct (the token loses only the
+            concepts' part, ``z @ W_dec``); otherwise the patches' tokens are replaced by ``b_dec``
+            and lose everything.
+
+    Returns:
+        callable: Maps the site's activation to the edited one; class and register tokens stay.
+    """
+    if latents is not None and not keep_error:
+        raise ValueError("latents can only be chosen with keep_error")
+
+    @torch.no_grad()
+    def edit(activation):
+        tokens, _ = model.spatial_tokens(activation)
+        where = (torch.ones(tokens.shape[:2], dtype=torch.bool, device=tokens.device) if patches is None
+                 else patches.to(tokens.device))[..., None]
+        if not keep_error:
+            return _replace_tokens(model, activation, torch.where(where, sae.b_dec.to(tokens.dtype), tokens))
+        z = sae.encode(tokens)
+        if latents is not None:
+            mask = latents.to(z.device, z.dtype)
+            z = z * (mask if mask.dim() == 1 else mask[:, None, :])
+        return _replace_tokens(model, activation, tokens - where * (z @ sae.W_dec).to(tokens.dtype))
+
+    return edit
+
+
+@torch.no_grad()
+def ablate_region(model, sae, x, layer, patches=None, latents=None, keep_error=True):
+    """The class probabilities with concepts removed in some patches (see `region_edit`), ``[B, classes]``."""
+    model.eval()
+    sae.eval()
+    x = x.to(next(model.parameters()).device)
+    with model.intervene({layer: region_edit(model, sae, patches, latents, keep_error)}):
+        return model(x).softmax(-1)
+
+
 def group_ablation(model, sae, images, layer, groups, target, batch_size=32):
     """Remove groups of concepts alone, in pairs and all together, and measure a class's probability.
 
