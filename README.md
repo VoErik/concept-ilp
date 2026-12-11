@@ -10,8 +10,8 @@ Rules that explain a trained image classifier, learned over the concepts of spar
    (`SAEConfig`; default TopK, 1024 concepts, 8 per patch); `sae.matryoshka=[64,256]` adds the
    Matryoshka loss over those prefix sizes.
 3. **Concepts per image** (`concepts.encode`): per layer, each concept's strength (largest activation
-   over the patches) and attribution to the predicted class (gradient x activation, summed over the
-   patches).
+   over the patches) and attribution to the predicted class (gradient x activation for its logit minus
+   the mean logit, summed over the patches).
 4. **Relevant concepts** (`concepts.relevance`): per class, the concepts with the largest mean
    attribution over the images predicted as the class.
 5. **Rules** (`rules.learn_rules`): Popper learns, per class, rules over the relevant concepts'
