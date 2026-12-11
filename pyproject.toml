@@ -1,12 +1,11 @@
 [project]
 name = "concept-ilp"
 version = "0.1.0"
-description = "Concepts of a trained image classifier: an SAE on its patch activations, shown in the images"
+description = "Rules that explain an image classifier, over the concepts of SAEs on its activations"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "jupyter>=1.1.1",
-    "matplotlib>=3.11.2",
     "pillow",
     "popper",
     "pyyaml",

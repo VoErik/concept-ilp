@@ -48,7 +48,9 @@ classifier:
   num_workers: 4
   seed: 0
 concepts:
-  layer: blocks.6
+  layers:
+  - blocks.6
+  shared: false
   sae:
     d_in: 0
     n_latents: 128
@@ -60,6 +62,7 @@ concepts:
     dead_after: 10000000
     normalize_decoder: true
     threshold_momentum: 0.99
+    matryoshka: null
     checkpoint_path: null
   steps: 20000
   batch_size: 1024
