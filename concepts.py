@@ -28,7 +28,7 @@ def encode(model, saes, loader, device):
     """Run the classifier over a loader and read its concepts at each layer of ``saes``.
 
     The activations stay as they are; each layer's concepts enter the forward pass through their
-    decoder contribution with zero value, so the gradient of the predicted class's log probability
+    decoder contribution with zero value, so the gradient of the predicted class's centered logit
     reaches them (and, through the unchanged activations, the earlier layers).
 
     Args:
@@ -40,7 +40,8 @@ def encode(model, saes, loader, device):
     Returns:
         dict: ``logits`` ``[N, classes]``, ``labels`` ``[N]``, and per layer ``strength`` (each
         concept's largest activation over the patches) and ``attribution`` (gradient x activation
-        for the predicted class's log probability, summed over the patches), ``{layer: [N, n_concepts]}``.
+        for the predicted class's logit minus the mean logit, summed over the patches; unlike the log
+        probability, it does not saturate for confident predictions), ``{layer: [N, n_concepts]}``.
     """
     model.eval()
     out = {"logits": [], "labels": [], "strength": {layer: [] for layer in saes},
@@ -61,7 +62,7 @@ def encode(model, saes, loader, device):
         with model.intervene({layer: edit(sae, layer) for layer, sae in saes.items()}):
             logits = model(batch["image"].to(device))
         target = logits.argmax(-1)
-        score = logits.log_softmax(-1)[torch.arange(len(target)), target].sum()
+        score = (logits[torch.arange(len(target)), target] - logits.mean(-1)).sum()
         grads = torch.autograd.grad(score, [latents[layer] for layer in saes])
         out["logits"].append(logits.detach().cpu())
         out["labels"].append(torch.as_tensor(batch["label"]))
