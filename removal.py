@@ -146,37 +146,56 @@ def removal_examples(model, saes, data, indices, concepts, present, split="train
     return out, torch.tensor(image), torch.tensor(column), torch.tensor(area)
 
 
-def concept_removal_examples(model, saes, data, indices, concepts, present, split="train", batch_size=32):
-    """New examples for the rule learner that separate concepts of the same place: for each image and each of
-    ``concepts`` present in it, the image with only that concept removed at its layer (its decoder contribution
-    subtracted where it is on, the rest of the activation kept), read by the classifier and the SAEs.
+def group_removal_examples(model, saes, data, indices, relevant, predicted, concepts, present, split="train",
+                           batch_size=32):
+    """New examples for the rule learner from removing groups of concepts at their layers (their decoder
+    contribution subtracted where they are on, the rest of the activation kept): a single concept is rebuilt by
+    the later layers or replaced by the others, a group is not. For an image predicted as class ``k``:
+
+    - all of ``k``'s relevant concepts removed;
+    - all of them but one, for each of them present in the image;
+    - another class's relevant concepts that are not ``k``'s, for each other class.
 
     Args:
         model (toolbox.torch.VisionModel): The classifier.
         saes (dict[str, toolbox.torch.SparseAutoencoder]): SAE per layer.
         data (data.Data): The dataset.
         indices (Sequence[int]): Images of ``split``.
+        relevant (dict[int, list[tuple[str, int]]]): Per class its relevant ``(layer, concept)`` pairs.
+        predicted (torch.Tensor): ``[N]`` the classifier's predictions on ``split``.
         concepts (Sequence[tuple[str, int]]): ``(layer, concept)`` pairs, the columns of ``present``.
         present (torch.Tensor): ``[N, len(concepts)]`` bool on ``split`` (`rules.presence`).
         split (str): The split.
         batch_size (int): Images per forward pass.
 
     Returns:
-        tuple: ``(out, image, column)``: `concepts.encode` output on the edited images, and per edited image its
-        source image and the column of the removed concept.
+        tuple: ``(out, image, kind)``: `concepts.encode` output on the edited images, and per edited image its
+        source image and what was removed: ``("all", k)``, ``("all but", (layer, concept))`` or ``("other", m)``.
     """
-    pairs = [(int(i), j) for i in indices for j in range(len(concepts)) if present[i, j]]
+    edits = []
+    for i in map(int, indices):
+        k = int(predicted[i])
+        own = relevant.get(k, [])
+        if own:
+            edits.append((i, own, ("all", k)))
+        for kept in own:
+            if present[i, concepts.index(kept)]:
+                edits.append((i, [lc for lc in own if lc != kept], ("all but", kept)))
+        for m, theirs in relevant.items():
+            other = [lc for lc in theirs if lc not in own]
+            if m != k and other:
+                edits.append((i, other, ("other", m)))
     labels = getattr(data, split).labels
 
     def batches():
-        for start in range(0, len(pairs), batch_size):
-            chunk = pairs[start:start + batch_size]
+        for start in range(0, len(edits), batch_size):
+            chunk = edits[start:start + batch_size]
             remove = {layer: torch.zeros(len(chunk), sae.cfg.n_latents, dtype=torch.bool) for layer, sae in saes.items()}
-            for row, (_, j) in enumerate(chunk):
-                layer, c = concepts[j]
-                remove[layer][row, c] = True
-            yield {"image": data.images(split, [i for i, _ in chunk]), "label": torch.tensor([labels[i] for i, _ in chunk]),
-                   "remove": remove}
+            for row, (_, group, _) in enumerate(chunk):
+                for layer, c in group:
+                    remove[layer][row, c] = True
+            yield {"image": data.images(split, [i for i, _, _ in chunk]),
+                   "label": torch.tensor([labels[i] for i, _, _ in chunk]), "remove": remove}
 
     out = encode(model, saes, batches(), next(model.parameters()).device)
-    return out, torch.tensor([i for i, _ in pairs]), torch.tensor([j for _, j in pairs])
+    return out, torch.tensor([i for i, _, _ in edits]), [kind for _, _, kind in edits]
