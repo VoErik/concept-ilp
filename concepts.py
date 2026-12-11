@@ -34,7 +34,9 @@ def encode(model, saes, loader, device):
     Args:
         model (toolbox.torch.VisionModel): The classifier.
         saes (dict[str, toolbox.torch.SparseAutoencoder]): SAE per layer.
-        loader (DataLoader): Unshuffled loader; outputs follow its order.
+        loader (DataLoader): Unshuffled loader; outputs follow its order. A batch may carry ``remove``,
+            ``{layer: [B, n_concepts] bool}``: these concepts are removed at that layer first (their
+            decoder contribution subtracted, the rest of the activation kept), then everything is read.
         device (torch.device): Device to run on.
 
     Returns:
@@ -47,12 +49,15 @@ def encode(model, saes, loader, device):
     out = {"logits": [], "labels": [], "strength": {layer: [] for layer in saes},
            "attribution": {layer: [] for layer in saes}}
     for batch in loader:
-        latents = {}
+        latents, remove = {}, batch.get("remove", {})
 
         def edit(sae, layer):
             def fn(activation):
                 tokens, _ = model.spatial_tokens(activation)
                 with torch.no_grad():
+                    if layer in remove:
+                        mask = remove[layer].to(tokens.device, tokens.dtype)[:, None]
+                        tokens = tokens - ((sae.encode(tokens) * mask) @ sae.W_dec).to(tokens.dtype)
                     z = sae.encode(tokens)
                 latents[layer] = z.requires_grad_()
                 part = z @ sae.W_dec
