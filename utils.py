@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from toolbox import load_yaml, save_yaml
 from toolbox.torch import (
+    SparseAutoencoder,
     Stepper,
     activation_batches,
     autocast,
@@ -22,7 +23,7 @@ from toolbox.torch import (
 )
 
 import clevr  # noqa: F401  (registers clevr_hans)
-from concepts import cache_activations, encode_dataset
+from concepts import cache_activations
 from config import ClassifierConfig, ConceptConfig
 from data import build_split, load_data
 
@@ -47,21 +48,15 @@ def load_classifier(model_dir, dev=None):
     return cfg, model.to(get_device(dev)).eval().requires_grad_(False), data
 
 
-def load_concepts(concept_dir, dev=None):
-    """Load a concept run: its classifier, SAE and stored outputs.
-
-    Returns:
-        tuple: ``(cfg, model, sae, data, outputs)``; ``cfg`` is the concept stage's
-        `config.ConceptConfig`, ``model`` and ``data`` as in `load_classifier`, ``outputs`` holds
-        ``train`` and ``test`` (see `concepts.encode_dataset`).
-    """
+def load_saes(concept_dir, dev=None):
+    """The SAEs of a concept run, ``{layer: sae}`` in eval mode (with ``shared``, the same SAE for every layer)."""
     concept_dir = Path(concept_dir)
     cfg = load_yaml(ConceptConfig, concept_dir / "config.yaml")
-    _, model, data = load_classifier(cfg.model, dev)
-    sae = create_sae(replace(cfg.sae, checkpoint_path=str(concept_dir / "sae.pt")),
-                     map_location=next(model.parameters()).device)
-    outputs = torch.load(concept_dir / "outputs.pt")
-    return cfg, model, sae, data, outputs
+    dev = get_device(dev)
+    files = {layer: "sae.pt" if cfg.shared else f"sae_{layer}.pt" for layer in cfg.layers}
+    loaded = {name: SparseAutoencoder.load(concept_dir / name, dev) for name in set(files.values())}
+    return {layer: loaded[name] for layer, name in files.items()}
+
 
 @torch.no_grad()
 def accuracy(model, loader, dev, precision="fp32"):
@@ -129,30 +124,24 @@ def train_classifier(cfg):
     print(f"test accuracy {accuracy(model, data.loader('test'), dev, cfg.precision):.4f}")
 
 def train_concepts(cfg):
-    """Stage 2: train an SAE on the training images' patch activations and store the concept outputs."""
+    """Stage 2: train SAEs on the training images' patch activations, one per layer or one shared."""
     seed_everything(cfg.seed)
     _, model, data = load_classifier(cfg.model)
     dev = next(model.parameters()).device
-    acts = cache_activations(model, data.loader("train"), cfg.layer, dev)
-    print(f"cached {len(acts)} activation vectors of dimension {acts.shape[1]} at {cfg.layer}")
-    try:
-        acts = acts.to(dev)
-    except torch.cuda.OutOfMemoryError:
-        pass #sample from CPU memory
-
-    cfg.sae = replace(cfg.sae, d_in=acts.shape[1], dead_after=min(cfg.sae.dead_after, len(acts)))
-    sae = create_sae(cfg.sae).to(dev)
-    train_sae(sae, activation_batches(acts, cfg.batch_size, seed=cfg.seed, device=dev), cfg.steps, cfg.optim)
-
-    outputs = {split: encode_dataset(model, sae, data.loader(split), cfg.layer, dev) for split in ("train", "test")}
-    test = outputs["test"]
-    acc = (test["logits"].argmax(-1) == test["labels"]).float().mean().item()
-    dead = (outputs["train"]["concepts"].sum(0) == 0).sum().item()
-    print(f"classifier accuracy {acc:.4f}, sae fvu {test['sae_fvu']:.4f}, dead concepts {dead}/{cfg.sae.n_latents}")
     out_dir = Path(cfg.out)
+    groups = {"sae.pt": cfg.layers} if cfg.shared else {f"sae_{layer}.pt": [layer] for layer in cfg.layers}
+    for name, layers in groups.items():
+        acts = torch.cat(list(cache_activations(model, data.loader("train"), layers, dev).values()))
+        print(f"{name}: {len(acts)} activation vectors of dimension {acts.shape[1]} at {', '.join(layers)}")
+        try:
+            acts = acts.to(dev)
+        except torch.cuda.OutOfMemoryError:
+            pass #sample from CPU memory
+        sae = create_sae(replace(cfg.sae, d_in=acts.shape[1], dead_after=min(cfg.sae.dead_after, len(acts)))).to(dev)
+        train_sae(sae, activation_batches(acts, cfg.batch_size, seed=cfg.seed, device=dev), cfg.steps, cfg.optim)
+        sae.save(out_dir / name, extra={"layers": layers})
+        del acts
     save_yaml(cfg, out_dir / "config.yaml")
-    sae.save(out_dir / "sae.pt", extra={"layer": cfg.layer})
-    torch.save(outputs, out_dir / "outputs.pt")
 
 def run_all(cfg):
     """Run all stages: the classifier to ``out``, the concepts to ``out/concepts``."""

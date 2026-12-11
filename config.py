@@ -47,16 +47,17 @@ class ClassifierConfig:
 
 @dataclass
 class ConceptConfig:
-    """Stage ``concepts``: train an SAE on the classifier's patch activations at one layer.
+    """Stage ``concepts``: train SAEs on the classifier's patch activations at some layers.
 
     Attributes:
         model: Folder of a trained classifier (the positional argument).
         out: Output folder (required).
-        layer: The concept site: the layer whose output the SAE decomposes, one vector per patch.
-            The default, the output of a ViT-S's second-to-last block, is what its last block
-            reads (where the class token attends to the patches); for a CNN e.g. ``layer4``.
-        sae: The SAE (``toolbox.torch.SAEConfig``); ``d_in`` is set from the layer, and
-            ``dead_after`` is capped at the number of training vectors (one pass).
+        layers: The layers whose outputs the SAEs decompose, one vector per patch (for a CNN e.g.
+            ``layer4``).
+        shared: One SAE for all layers, trained on the vectors of all of them (the layers must have
+            the same width); otherwise one SAE per layer.
+        sae: The SAE (``toolbox.torch.SAEConfig``; ``matryoshka`` for the Matryoshka loss); ``d_in``
+            is set from the layer, and ``dead_after`` is capped at the number of training vectors.
         steps: SAE training steps.
         batch_size: Activation vectors per step.
         optim: SAE optimizer.
@@ -65,7 +66,8 @@ class ConceptConfig:
 
     model: str = ""
     out: str = ""
-    layer: str = "blocks.10"
+    layers: list[str] = field(default_factory=lambda: ["blocks.10"])
+    shared: bool = False
     sae: SAEConfig = field(default_factory=lambda: SAEConfig(d_in=0, n_latents=1024, activation="topk", k=8))
     steps: int = 20000
     batch_size: int = 1024

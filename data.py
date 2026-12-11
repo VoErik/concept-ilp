@@ -2,7 +2,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-import torch
 from toolbox import FileListSource, ImageFolderSource, Registry, map_field
 from toolbox.torch import make_loader
 
@@ -77,28 +76,6 @@ def folder_dataset(root, split):
 register_dataset("folder", folder_dataset)
 
 
-class EvalView:
-    """A split with the eval transform, indexed like a torch dataset: ``view[i] -> (image, label)``.
-
-    Attributes:
-        split (ImageSplit): The split.
-        transform (callable): The eval transform.
-        classes (list[str]): Class names.
-        targets (list[int]): Labels, in dataset order.
-    """
-
-    def __init__(self, split, transform):
-        self.split, self.transform = split, transform
-        self.classes, self.targets = split.classes, split.labels
-
-    def __len__(self):
-        return len(self.split)
-
-    def __getitem__(self, i):
-        record = self.split[i]
-        return self.transform(record["image"]), record["label"]
-
-
 @dataclass
 class Data:
     """A dataset's splits with the classifier's transforms.
@@ -112,7 +89,7 @@ class Data:
         train_transform (callable): Transform with augmentation (the eval transform if the dataset
             has none, e.g. CLEVR-Hans).
         eval_transform (callable): Transform for evaluation.
-        mean (tuple[float, ...]): Normalization mean (for plots).
+        mean (tuple[float, ...]): Normalization mean.
         std (tuple[float, ...]): Normalization std.
         batch_size (int): Images per batch.
         num_workers (int): Loader worker processes.
@@ -134,11 +111,6 @@ class Data:
         """Class names."""
         return self.test.classes
 
-    @property
-    def augmented(self):
-        """Whether training images are augmented (otherwise augmented views would repeat them)."""
-        return self.train_transform is not self.eval_transform
-
     def loader(self, split="test", augment=False, shuffle=False, drop_last=False, seed=0):
         """A toolbox loader over a split; batches are dicts with ``image``, ``label`` and ``path``.
 
@@ -152,15 +124,6 @@ class Data:
         tf = self.train_transform if augment else self.eval_transform
         return make_loader(getattr(self, split), self.batch_size, shuffle=shuffle, drop_last=drop_last, seed=seed,
                            num_workers=self.num_workers, transform=map_field("image", tf))
-
-    def view(self, split="test"):
-        """The split with the eval transform, ``view[i] -> (image, label)`` (see `EvalView`)."""
-        return EvalView(getattr(self, split), self.eval_transform)
-
-    def images(self, split, indices):
-        """``[n, 3, H, W]`` eval-transformed images of a split."""
-        view = self.view(split)
-        return torch.stack([view[int(i)][0] for i in indices])
 
 
 def build_split(name, split, root=None, classes=None):
