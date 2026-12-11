@@ -79,3 +79,12 @@ def relevance(out, layer, n_classes):
     ``[classes, n_concepts]`` (NaN for classes never predicted)."""
     predicted = out["logits"].argmax(-1)
     return torch.stack([out["attribution"][layer][predicted == k].mean(0) for k in range(n_classes)])
+
+
+@torch.no_grad()
+def patch_concepts(model, sae, x, layer):
+    """Each patch's concepts at a layer for a batch of images: ``([B, R, n_concepts], (rows, cols))``."""
+    model.eval()
+    features = model.run_with_features(x.to(next(model.parameters()).device), layers=layer).features
+    tokens, grid = model.spatial_tokens(features)
+    return sae.encode(tokens).cpu(), grid

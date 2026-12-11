@@ -17,7 +17,8 @@ Rules that explain a trained image classifier, learned over the concepts of spar
 5. **Rules** (`rules.learn_rules`): Popper learns, per class, rules over the relevant concepts'
    presence that reproduce the classifier's predictions.
 
-Steps 1 and 2 are the stages of `main.py`; `rules.ipynb` runs steps 3 to 5.
+Steps 1 and 2 are the stages of `main.py`; `rules.ipynb` runs steps 3 to 5 and shows the relevant
+concepts and those in the rules where they are on in the images (`viz.py`).
 
 ```bash
 uv sync
@@ -75,4 +76,5 @@ SWI-Prolog 9.1.12 or newer on the system (`swipl --version`; Ubuntu: `ppa:swi-pr
 - `clevr.py`: CLEVR-Hans
 - `concepts.py`: activations for SAE training, concepts per image, relevance per class
 - `rules.py`: Popper tasks, rules per class, fidelity to the classifier
+- `viz.py`: a concept on the images where it is strongest (`show_concept`), one image with its concepts (`show_image`)
 - `rules.ipynb`: steps 3 to 5 for a concept run
