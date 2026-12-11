@@ -48,12 +48,12 @@ classifier:
   num_workers: 4
   seed: 0
 concepts:
-  layer: blocks.10
+  layer: blocks.6
   sae:
     d_in: 0
-    n_latents: 1024
+    n_latents: 128
     activation: topk
-    k: 8
+    k: 4
     l1_coef: 0.0
     aux_k: 0
     aux_coef: 0.03125

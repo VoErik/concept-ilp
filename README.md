@@ -48,11 +48,6 @@ single stage; lists as `[a,b]`); `main.py <stage> -h` lists the settings in effe
 classifier to `out` and the concepts to `out/concepts`. Each stage writes to its own folder, with
 its settings in `config.yaml`: `classifier.safetensors` (the timm model's weights); `sae.pt` and
 `outputs.pt`.
-`main.load_classifier` and `main.load_concepts` restore them. Code is documented with Google-style
-docstrings.
-
-**Memory.** The concept stage caches all training activations at the site (float16): 9,000
-CLEVR-Hans3 images x 1,369 DINOv2 patches x 384 dimensions is about 9.5 GB.
 
 ## Datasets
 
