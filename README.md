@@ -20,7 +20,10 @@ Rules that explain a trained image classifier, learned over the concepts of spar
    together cannot be told apart. For an image and a concept present in it, the patches where the
    concept is on (widened by a ring) are inpainted with ROAD's noisy linear imputation (Rong et al.,
    2022); the edited image, read again by the classifier and the SAEs, is one more example with the
-   classifier's new prediction. The same holes at random places are the control.
+   classifier's new prediction. The same holes at random places are the control. Inpainting cannot
+   separate concepts of the same object (e.g. *gray* and *cube*), so `removal.concept_removal_examples`
+   also removes only one concept at its layer (its decoder contribution, the rest of the activation
+   kept) and reads the image again at every layer.
 
 Steps 1 and 2 are the stages of `main.py`; `rules.ipynb` runs steps 3 to 6 and shows the relevant
 concepts and those in the rules where they are on in the images (`viz.py`).
@@ -82,5 +85,5 @@ SWI-Prolog 9.1.12 or newer on the system (`swipl --version`; Ubuntu: `ppa:swi-pr
 - `concepts.py`: activations for SAE training, concepts per image, relevance per class
 - `rules.py`: Popper tasks, rules per class, fidelity to the classifier
 - `viz.py`: a concept on the images where it is strongest (`show_concept`), one image with its concepts (`show_image`)
-- `removal.py`: ROAD imputation, concept masks, removal examples
+- `removal.py`: ROAD imputation, concept masks, removal examples (inpainted patches, single concepts)
 - `rules.ipynb`: steps 3 to 6 for a concept run
