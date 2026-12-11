@@ -10,6 +10,7 @@ dependencies = [
     "pillow",
     "popper",
     "pyyaml",
+    "scipy>=1.16",
     "timm>=1.0.31",
     # models, data loading, optimizers, checkpoints, configs and the SAE; uv.lock pins the commit
     # (`uv lock --upgrade-package toolbox` to update). While developing both, use a local checkout:
