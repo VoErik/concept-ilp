@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+import torch
 from toolbox import FileListSource, ImageFolderSource, Registry, map_field
 from toolbox.torch import make_loader
 
@@ -124,6 +125,10 @@ class Data:
         tf = self.train_transform if augment else self.eval_transform
         return make_loader(getattr(self, split), self.batch_size, shuffle=shuffle, drop_last=drop_last, seed=seed,
                            num_workers=self.num_workers, transform=map_field("image", tf))
+
+    def images(self, split, indices):
+        """``[n, 3, H, W]`` eval-transformed images of a split."""
+        return torch.stack([self.eval_transform(getattr(self, split)[int(i)]["image"]) for i in indices])
 
 
 def build_split(name, split, root=None, classes=None):
