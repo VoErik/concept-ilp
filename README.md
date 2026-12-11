@@ -21,9 +21,11 @@ Rules that explain a trained image classifier, learned over the concepts of spar
    concept is on (widened by a ring) are inpainted with ROAD's noisy linear imputation (Rong et al.,
    2022); the edited image, read again by the classifier and the SAEs, is one more example with the
    classifier's new prediction. The same holes at random places are the control. Inpainting cannot
-   separate concepts of the same object (e.g. *gray* and *cube*), so `removal.concept_removal_examples`
-   also removes only one concept at its layer (its decoder contribution, the rest of the activation
-   kept) and reads the image again at every layer.
+   separate concepts of the same object (e.g. *gray* and *cube*), so `removal.group_removal_examples`
+   also removes concepts at their layers (their decoder contribution, the rest of the activation kept)
+   and reads the image again at every layer. A single concept is rebuilt by the later layers or
+   replaced by the others, so groups are removed: for an image predicted as class k, all of k's
+   relevant concepts, all of them but one, and each other class's relevant concepts that are not k's.
 
 Steps 1 and 2 are the stages of `main.py`; `rules.ipynb` runs steps 3 to 6 and shows the relevant
 concepts and those in the rules where they are on in the images (`viz.py`).
