@@ -108,3 +108,50 @@ def show_image(model, saes, data, out, index, concepts=None, top=7, split="test"
                       f"attr {out['attribution'][layer][index, c]:.2g}")
     images = denormalize(x, data.mean, data.std).expand(len(maps), -1, -1, -1)
     return show_images(images, maps, titles, ncols)
+
+
+def show_regions(images, regions, grid, titles=None, ncols=4, size=2.8, label_ids=True):
+    """Plot ``[B, 3, H, W]`` images in ``[0, 1]`` overlaid with their discovered regions in colour.
+
+    Args:
+        images (torch.Tensor): ``[B, 3, H, W]`` images in ``[0, 1]`` (`denormalize`).
+        regions (Sequence[torch.Tensor]): Per image ``[R]`` long region IDs (``-1`` for background).
+        grid (tuple[int, int]): Patch grid ``(rows, cols)``.
+        titles (Sequence[str], optional): One title per image.
+        ncols (int): Images per row.
+        size (float): Size of each panel in inches.
+        label_ids (bool): Draw each region's integer ID at its centroid.
+    """
+    n = len(images)
+    ncols = max(1, min(ncols, n))
+    nrows = math.ceil(n / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * size, nrows * (size + 0.45)),
+                             squeeze=False, layout="constrained")
+    colors = plt.get_cmap("tab20")
+    rows, cols = grid
+    for i, ax in enumerate(axes.flat):
+        ax.axis("off")
+        if i >= n:
+            continue
+        _, h, w = images[i].shape
+        ax.imshow(images[i].permute(1, 2, 0).numpy())
+        ids = regions[i].view(rows, cols)
+        shade = torch.zeros(rows, cols, 4)
+        n_reg = int(ids.max().item()) + 1
+        for m in range(n_reg):
+            mask = ids == m
+            if not mask.any():
+                continue
+            shade[mask] = torch.tensor([*colors(m % 20)[:3], 0.55], dtype=shade.dtype)
+            if label_ids:
+                ys, xs = mask.nonzero(as_tuple=True)
+                cy = (ys.float().mean().item() + 0.5) * (h / rows)
+                cx = (xs.float().mean().item() + 0.5) * (w / cols)
+                txt = ax.text(cx, cy, str(m), color="white", fontsize=8, fontweight="bold",
+                              ha="center", va="center")
+                txt.set_path_effects([pe.withStroke(linewidth=2.0, foreground="black")])
+        ax.imshow(shade.numpy(), extent=(0, w, h, 0), interpolation="nearest")
+        if titles is not None:
+            ax.set_title(titles[i], fontsize=7)
+    plt.close(fig)
+    return fig
