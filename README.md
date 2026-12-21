@@ -98,7 +98,7 @@ SWI-Prolog 9.1.12 or newer on the system (`swipl --version`; Ubuntu: `ppa:swi-pr
 - `rules.py`: Popper tasks, rules per class, fidelity to the classifier
 - `viz.py`: concept and region visualizations (`show_concept`, `show_image`, `show_regions`)
 - `removal.py`: ROAD imputation, concept masks, removal examples (inpainted patches, single concepts)
-- `regions.py`: unsupervised MaskCut region discovery, per-region concept pooling, region faithfulness and binding ceiling
+- `regions.py`: domain-agnostic Feature-SLIC + semantic RAG merge + attribution-filtered region discovery, per-region concept pooling, faithfulness and binding ceiling
 - `diagnose.py`: Phase 1 diagnostic funnel (hard SAE replacement, token role, probe ceilings, MI thresholds, multi-class rule evaluation)
 - `rules.ipynb`: steps 3 to 6 and diagnostics for a concept run
 - `regions.ipynb`: unsupervised region discovery, visual check, faithfulness and binding ceiling

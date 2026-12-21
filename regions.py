@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -7,225 +9,236 @@ from concepts import _replace_tokens
 from diagnose import linear_probe, tree_probe
 
 
-def _fiedler(w, seed=0):
-    """Second-largest eigenpair of the normalized affinity ``S = D^{-1/2} W D^{-1/2}`` and the
-    corresponding normalized-cut vector ``y = D^{-1/2} v_1``.
+def _feature_slic(normed, grid, n_seeds=36, spatial_weight=1.0, n_iters=10):
+    """Batched GPU Feature-SLIC: partition ``[B, R, D]`` unit patch features into compact superpixels.
 
-    Uses exact `torch.linalg.eigh` for small graphs (``m <= 384``) and GPU-friendly shifted block
-    subspace iteration (width 4 + Rayleigh-Ritz) for larger patch grids (e.g. 37x37 = 1369).
+    Minimizes ``(1 - cos(f_p, mu_k)) + spatial_weight * ||coord_p - mu_coord_k||^2`` from a regular
+    grid of seeds, so superpixels align with semantic boundaries while staying spatially compact
+    (preventing distant identical objects from merging).
     """
-    m = w.shape[0]
-    d = w.sum(dim=1).clamp(min=1e-8)
-    inv_sqrt_d = d.rsqrt()
-    s = w * inv_sqrt_d[:, None] * inv_sqrt_d[None, :]
-    s = 0.5 * (s + s.T)
-
-    if m <= 384:
-        evals, evecs = torch.linalg.eigh(s)
-        lam = float(evals[-2].item())
-        v1 = evecs[:, -2]
-        return lam, inv_sqrt_d * v1
-
-    v0 = d.sqrt()
-    v0 = v0 / v0.norm().clamp(min=1e-8)
-    q_dim = min(4, m - 1)
-    gen = torch.Generator(device=w.device).manual_seed(seed)
-    q = torch.randn(m, q_dim, device=w.device, dtype=w.dtype, generator=gen)
-    q = q - v0[:, None] * (v0 @ q)[None, :]
-    q, _ = torch.linalg.qr(q)
-
-    # Shift M = 0.5 * (I + S) so eigenvalues lie in [0, 1] with identical eigenvectors.
-    for _ in range(35):
-        q = 0.5 * (q + s @ q)
-        q = q - v0[:, None] * (v0 @ q)[None, :]
-        q, _ = torch.linalg.qr(q)
-
-    h = q.T @ (s @ q)
-    h = 0.5 * (h + h.T)
-    evals, evecs = torch.linalg.eigh(h)
-    lam = float(evals[-1].item())
-    v1 = q @ evecs[:, -1]
-    return lam, inv_sqrt_d * v1
-
-
-def _connected_components(indices_1d, rows, cols):
-    """Split a 1D array of flat patch indices into 4-connected components (list of 1D numpy arrays)."""
-    if len(indices_1d) == 0:
-        return []
-    mask_2d = np.zeros((rows, cols), dtype=bool)
-    mask_2d[indices_1d // cols, indices_1d % cols] = True
-    labeled, n_comp = ndimage.label(mask_2d)
-    flat_labels = labeled.ravel()
-    return [np.flatnonzero(flat_labels == cid) for cid in range(1, n_comp + 1)]
-
-
-def _otsu_threshold(values, n_bins=64):
-    """Exact 1D Otsu threshold maximizing between-class variance."""
-    v = np.asarray(values, dtype=np.float64)
-    lo, hi = float(v.min()), float(v.max())
-    if not (lo < hi):
-        return hi
-    hist, edges = np.histogram(v, bins=n_bins, range=(lo, hi))
-    centers = 0.5 * (edges[:-1] + edges[1:])
-    w0 = np.cumsum(hist).astype(np.float64)
-    w1 = w0[-1] - w0
-    m0 = np.cumsum(hist * centers)
-    m_total = m0[-1]
-    valid = (w0 > 0) & (w1 > 0)
-    if not valid.any():
-        return 0.5 * (lo + hi)
-    mu0 = m0[valid] / w0[valid]
-    mu1 = (m_total - m0[valid]) / w1[valid]
-    var_between = w0[valid] * w1[valid] * (mu0 - mu1) ** 2
-    best = int(np.flatnonzero(valid)[int(np.argmax(var_between))])
-    return float(edges[best + 1])
-
-
-def border_foreground(tokens, grid, border_frac=0.15, bias=0.0):
-    """Unsupervised foreground mask ``[R]`` bool and border-similarity score ``[R]`` via Otsu thresholding.
-
-    Computes each patch's mean cosine similarity to its top-``k`` most similar image-border patches
-    (``k = round(border_frac * n_border)``): background regions—even under lighting gradients or
-    multi-part backgrounds like sky + grass—match many border patches, while foreground objects do
-    not. Otsu's threshold cleanly separates the two modes without slicing the background.
-    """
+    b, r, _ = normed.shape
     rows, cols = grid
-    r = rows * cols
-    border = np.zeros(r, dtype=bool)
-    b2d = border.reshape(rows, cols)
-    b2d[0, :] = b2d[-1, :] = b2d[:, 0] = b2d[:, -1] = True
-    border_idx = torch.from_numpy(np.flatnonzero(border)).to(tokens.device)
+    gy = min(max(2, round(math.sqrt(n_seeds * rows / max(cols, 1)))), max(2, rows // 2))
+    gx = min(max(2, round(n_seeds / gy)), max(2, cols // 2))
+    k = gy * gx
 
-    raw_normed = F.normalize(tokens.float(), dim=-1)
-    b_sim = raw_normed @ raw_normed[border_idx].T  # [R, n_border]
-    k = max(4, min(len(border_idx), round(border_frac * len(border_idx))))
-    bg_score = b_sim.topk(k, dim=1).values.mean(dim=1).cpu().numpy()
-    thresh = _otsu_threshold(bg_score) + bias
-    return torch.from_numpy(bg_score <= thresh), bg_score, thresh
+    ys = torch.linspace(0.0, 1.0, rows, device=normed.device, dtype=normed.dtype)
+    xs = torch.linspace(0.0, 1.0, cols, device=normed.device, dtype=normed.dtype)
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    coords = torch.stack([yy.reshape(-1), xx.reshape(-1)], dim=-1)  # [R, 2]
+
+    sy = torch.linspace(0, rows - 1, gy + 2, device=normed.device)[1:-1].round().long()
+    sx = torch.linspace(0, cols - 1, gx + 2, device=normed.device)[1:-1].round().long()
+    syy, sxx = torch.meshgrid(sy, sx, indexing="ij")
+    seed_idx = (syy.reshape(-1) * cols + sxx.reshape(-1)).clamp(0, r - 1)  # [K]
+
+    mu_f = normed[:, seed_idx]  # [B, K, D]
+    mu_c = coords[seed_idx][None].expand(b, -1, -1)  # [B, K, 2]
+    coords_b = coords[None].expand(b, -1, -1)
+
+    assign = torch.zeros(b, r, dtype=torch.long, device=normed.device)
+    for _ in range(n_iters):
+        feat_dist = 1.0 - torch.bmm(normed, mu_f.transpose(1, 2))
+        coord_dist = ((coords[None, :, None, :] - mu_c[:, None, :, :]) ** 2).sum(-1)
+        assign = (feat_dist + spatial_weight * coord_dist).argmin(dim=-1)
+
+        oh = F.one_hot(assign, k).to(normed.dtype)  # [B, R, K]
+        counts = oh.sum(dim=1)  # [B, K]
+        non_empty = counts > 0
+        new_f = F.normalize(torch.bmm(oh.transpose(1, 2), normed), dim=-1)
+        new_c = torch.bmm(oh.transpose(1, 2), coords_b) / counts.clamp(min=1).unsqueeze(-1)
+        mu_f = torch.where(non_empty.unsqueeze(-1), new_f, mu_f)
+        mu_c = torch.where(non_empty.unsqueeze(-1), new_c, mu_c)
+
+    return assign.cpu().numpy()
 
 
-def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None,
-                  max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=-0.05,
-                  shadow_ratio=0.65, foreground=None, eps=1e-5):
-    """Discover individual object regions in one image via foreground gating + recursive NCut.
+def _split_connected(assign_1d, rows, cols):
+    """Ensure every superpixel label is a single 4-connected component, returning ``[rows, cols]`` ints."""
+    grid = assign_1d.reshape(rows, cols)
+    out = np.full((rows, cols), -1, dtype=np.int64)
+    next_id = 0
+    for lbl in np.unique(grid):
+        labeled, n_comp = ndimage.label(grid == lbl)
+        for cid in range(1, n_comp + 1):
+            out[labeled == cid] = next_id
+            next_id += 1
+    return out, next_id
 
-    1. **Foreground mask**: uses `border_foreground` (border-affinity Otsu thresholding, or a caller-
-       provided ``foreground`` mask) to isolate all foreground objects cleanly without slicing
-       background lighting gradients or dropping isolated objects.
-    2. **Recursive object split**: centers patch tokens across the image (removing ViT cone
-       anisotropy) and recursively applies Normalized Cut (``tau_split``, ``split_ncut``) inside
-       each connected foreground blob (largest first), splitting touching objects into individual
-       instances while keeping cohesive objects intact.
-    3. **Shadow-halo cleanup**: drops any split region whose mean border-similarity sits closer to
-       the background floor than to solid objects (controlled by ``shadow_ratio``).
+
+def _rag_merge(labels_2d, n_init, normed_np, min_patches=2, merge_sim=0.55):
+    """Merge tiny fragments and semantically similar adjacent superpixels on the 4-neighbour RAG.
+
+    Works on the entire image with no foreground/background or border heuristics: uniform background
+    patches (sky, skin, floor) naturally merge into one region while distinct touching objects or
+    border confounders stay separate.
+    """
+    rows, cols = labels_2d.shape
+    flat_lbl = labels_2d.ravel()
+    d = normed_np.shape[1]
+
+    feat_sum = np.zeros((n_init, d), dtype=np.float64)
+    np.add.at(feat_sum, flat_lbl, normed_np)
+    sizes = np.bincount(flat_lbl, minlength=n_init).astype(np.int64)
+    alive = sizes > 0
+
+    def unit(vec):
+        nrm = float(np.linalg.norm(vec))
+        return vec / nrm if nrm > 1e-8 else vec
+
+    means = np.zeros_like(feat_sum)
+    for u in range(n_init):
+        if alive[u]:
+            means[u] = unit(feat_sum[u])
+
+    # Build 4-neighbour Region Adjacency Graph
+    adj = [set() for _ in range(n_init)]
+    for a, b in ((labels_2d[:, :-1], labels_2d[:, 1:]), (labels_2d[:-1, :], labels_2d[1:, :])):
+        diff = a != b
+        for u, v in zip(a[diff].tolist(), b[diff].tolist()):
+            adj[u].add(v)
+            adj[v].add(u)
+
+    parent = list(range(n_init))
+
+    def find(u):
+        while parent[u] != u:
+            parent[u] = parent[parent[u]]
+            u = parent[u]
+        return u
+
+    def merge(u, v):
+        """Merge ``v`` into ``u``."""
+        parent[v] = u
+        alive[v] = False
+        feat_sum[u] += feat_sum[v]
+        sizes[u] += sizes[v]
+        means[u] = unit(feat_sum[u])
+        adj[u].discard(v)
+        for nbr in list(adj[v]):
+            if nbr == u:
+                continue
+            adj[nbr].discard(v)
+            adj[nbr].add(u)
+            adj[u].add(nbr)
+        adj[v].clear()
+
+    # Pass 1: absorb tiny (< min_patches) fragments into their most semantically similar neighbour
+    tiny_order = sorted((u for u in range(n_init) if alive[u] and sizes[u] < min_patches), key=lambda u: sizes[u])
+    for u in tiny_order:
+        u = find(u)
+        if not alive[u] or sizes[u] >= min_patches or not adj[u]:
+            continue
+        best_v = max(adj[u], key=lambda v: float(np.dot(means[u], means[v])))
+        merge(best_v, u)
+
+    # Pass 2: greedily merge the most similar adjacent pair while cosine similarity >= merge_sim
+    while True:
+        best_sim = merge_sim
+        best_pair = None
+        for u in range(n_init):
+            if not alive[u]:
+                continue
+            for v in adj[u]:
+                if v > u and alive[v]:
+                    sim = float(np.dot(means[u], means[v]))
+                    if sim >= best_sim:
+                        best_sim = sim
+                        best_pair = (u, v)
+        if best_pair is None:
+            break
+        merge(best_pair[0], best_pair[1])
+
+    # Remap to contiguous region IDs 0..K-1
+    roots = [u for u in range(n_init) if alive[u]]
+    remap = {u: idx for idx, u in enumerate(roots)}
+    out = np.empty(rows * cols, dtype=np.int64)
+    for i, lbl in enumerate(flat_lbl):
+        out[i] = remap[find(int(lbl))]
+    return out, len(roots)
+
+
+def partition_regions(tokens, grid, patch_attr=None, n_seeds=36, spatial_weight=1.0, n_iters=10,
+                      merge_sim=0.55, min_patches=None, max_regions=10, min_density=0.5, min_share=0.25):
+    """Domain-agnostic whole-image region discovery via Feature-SLIC + semantic RAG merge + attribution.
+
+    Makes **no** border-is-background or isolated-object assumptions (so it handles CLEVR, ImageNet,
+    dermoscopic lesions, edge rulers, and background confounders alike):
+
+    1. **Feature-SLIC**: partitions per-image centered, normalized patch tokens into compact superpixels.
+    2. **Semantic RAG merge**: merges adjacent superpixels whose mean cosine similarity is at least
+       ``merge_sim`` (uniform backgrounds merge into one region while distinct touching objects and
+       border confounders stay separate).
+    3. **Attribution filter** (when ``patch_attr`` is given): keeps every region whose per-patch
+       attribution density is at least ``min_density`` times the image average **or** whose total
+       attribution share is at least ``min_share`` (so large background confounders that the model
+       genuinely relies on are kept, while unattributed background is dropped), ranked by descending
+       attribution.
 
     Args:
-        tokens (torch.Tensor): ``[R, D]`` spatial patch tokens for one image.
-        grid (tuple[int, int]): Patch grid ``(rows, cols)`` with ``rows * cols == R``.
-        tau_split (float): Centered cosine similarity threshold for splitting touching objects.
-        max_regions (int): Maximum regions to extract.
-        min_patches (int | None): Minimum patch count per region (defaults to ``max(2, round(0.003 * R))``).
-        max_area (float): Reject final regions covering more than this share of patches.
-        max_border (float): Reject final regions covering more than this share of border patches.
-        split_ncut (float): Recursively split a foreground blob when its internal ``1 - lambda_1 <= split_ncut``.
-        fg_bias (float): Offset added to Otsu's foreground threshold (negative = tighter foreground,
-            sheds cast-shadow halos around objects).
-        shadow_ratio (float | None): Reject split regions whose mean ``bg_score`` exceeds
-            ``min_obj + shadow_ratio * (bg_mean - min_obj)`` (None disables).
-        foreground (torch.Tensor, optional): ``[R]`` bool pre-computed foreground mask.
-        eps (float): Floor edge weight for disconnected patch pairs.
+        tokens (torch.Tensor): ``[B, R, D]`` spatial patch tokens.
+        grid (tuple[int, int]): Patch grid ``(rows, cols)``.
+        patch_attr (torch.Tensor, optional): ``[B, R]`` non-negative per-patch classifier attribution.
+        n_seeds (int): Initial SLIC grid seeds per image.
+        spatial_weight (float): Spatial compactness weight in Feature-SLIC.
+        n_iters (int): Feature-SLIC iterations.
+        merge_sim (float): Cosine similarity threshold for merging adjacent superpixels.
+        min_patches (int | None): Minimum patch count before absorbing tiny fragments (defaults to
+            ``max(2, round(0.003 * R))``).
+        max_regions (int): Maximum regions kept per image.
+        min_density (float): Minimum attribution density relative to image mean to keep a region.
+        min_share (float): Minimum total attribution share to keep a region regardless of area.
 
     Returns:
-        torch.Tensor: ``[R]`` long on CPU, region index ``0..K-1`` (largest first) or ``-1`` for background.
+        tuple[torch.Tensor, list[list[float]]]: ``(regions [B, R] long, attr_shares)`` where region
+        ``-1`` is unattributed background and ``0..K-1`` are ordered by descending attribution (or
+        size when ``patch_attr`` is None).
     """
     rows, cols = grid
     r = rows * cols
     if min_patches is None:
         min_patches = max(2, round(0.003 * r))
 
-    border = np.zeros(r, dtype=bool)
-    b2d = border.reshape(rows, cols)
-    b2d[0, :] = b2d[-1, :] = b2d[:, 0] = b2d[:, -1] = True
-    border_total = float(border.sum())
-
-    # Stage 1: foreground connected blobs
-    fg_auto, bg_score, _ = border_foreground(tokens, grid, bias=fg_bias)
-    fg = fg_auto if foreground is None else foreground.detach().cpu().bool()
-    bg_mask = ~fg.numpy()
-    bg_mean = float(bg_score[bg_mask].mean()) if bg_mask.any() else float(bg_score.max())
-    fg_idx = np.flatnonzero(fg.numpy())
-    fg_blobs = [comp for comp in _connected_components(fg_idx, rows, cols) if len(comp) >= min_patches]
-
-    # Stage 2: recursively split multi-object foreground blobs using image-centered cosine affinity
-    centered = tokens.float() - tokens.float().mean(dim=0, keepdim=True)
+    centered = tokens.float() - tokens.float().mean(dim=1, keepdim=True)
     normed = F.normalize(centered, dim=-1)
-    sim = normed @ normed.T
-    w_split = torch.where(sim >= tau_split, torch.ones_like(sim), torch.full_like(sim, eps))
-    w_split.fill_diagonal_(1.0)
+    assign_batch = _feature_slic(normed, grid, n_seeds=n_seeds, spatial_weight=spatial_weight, n_iters=n_iters)
+    normed_cpu = normed.detach().cpu().numpy()
+    attr_cpu = patch_attr.detach().float().cpu().numpy() if patch_attr is not None else None
 
-    queue = list(fg_blobs)
-    final = []
-    split_seed = 0
-    while queue:
-        queue.sort(key=len)
-        comp = queue.pop()
-        if len(comp) < 2 * min_patches or len(final) + len(queue) + 1 >= max_regions:
-            final.append(comp)
-            continue
+    out_regions = []
+    out_shares = []
+    for b in range(len(tokens)):
+        labels_2d, n_init = _split_connected(assign_batch[b], rows, cols)
+        merged, n_reg = _rag_merge(labels_2d, n_init, normed_cpu[b], min_patches=min_patches, merge_sim=merge_sim)
+        sizes = np.bincount(merged, minlength=n_reg).astype(np.float64)
 
-        comp_t = torch.from_numpy(comp).to(tokens.device)
-        lam, y = _fiedler(w_split[comp_t][:, comp_t], seed=split_seed)
-        split_seed += 1
-        if 1.0 - lam > split_ncut:
-            final.append(comp)
-            continue
-
-        y_np = y.cpu().numpy()
-        parts = []
-        for side_mask in (y_np >= 0, y_np < 0):
-            for sub in _connected_components(comp[side_mask], rows, cols):
-                if len(sub) >= min_patches:
-                    parts.append(sub)
-        if len(parts) <= 1:
-            final.append(comp)
+        if attr_cpu is not None:
+            pa = np.maximum(attr_cpu[b], 0.0)
+            reg_attr = np.bincount(merged, weights=pa, minlength=n_reg).astype(np.float64)
+            total_attr = float(reg_attr.sum())
+            if total_attr > 1e-12:
+                shares = reg_attr / total_attr
+                rel_density = shares / np.maximum(sizes / float(r), 1e-12)
+                kept = [u for u in range(n_reg) if (rel_density[u] >= min_density) or (shares[u] >= min_share)]
+                if not kept:
+                    kept = [int(np.argmax(reg_attr))]
+                kept.sort(key=lambda u: reg_attr[u], reverse=True)
+                kept = kept[:max_regions]
+                region_shares = [float(shares[u]) for u in kept]
+            else:
+                kept = sorted(range(n_reg), key=lambda u: sizes[u], reverse=True)[:max_regions]
+                region_shares = [0.0 for _ in kept]
         else:
-            queue.extend(parts)
+            kept = sorted(range(n_reg), key=lambda u: sizes[u], reverse=True)[:max_regions]
+            region_shares = [float(sizes[u] / r) for u in kept]
 
-    # Filter surviving background-like and cast-shadow halo regions after splitting
-    kept = [
-        comp for comp in final
-        if len(comp) >= min_patches
-        and len(comp) / float(r) <= max_area
-        and float(border[comp].sum()) / border_total <= max_border
-    ]
-    if shadow_ratio is not None and len(kept) > 1:
-        reg_scores = [float(bg_score[comp].mean()) for comp in kept]
-        min_obj = min(reg_scores)
-        cutoff = min_obj + shadow_ratio * (bg_mean - min_obj)
-        filtered = [comp for comp, sc in zip(kept, reg_scores) if sc <= cutoff]
-        if filtered:
-            kept = filtered
+        final = torch.full((r,), -1, dtype=torch.long)
+        for new_id, old_id in enumerate(kept):
+            final[torch.from_numpy(merged == old_id)] = new_id
+        out_regions.append(final)
+        out_shares.append(region_shares)
 
-    kept.sort(key=len, reverse=True)
-    kept = kept[:max_regions]
-    out = torch.full((r,), -1, dtype=torch.long)
-    for rid, patches in enumerate(kept):
-        out[torch.from_numpy(patches)] = rid
-    return out
-
-
-def sae_foreground(z, max_commonness=0.5, min_active=1):
-    """Optional unsupervised foreground mask ``[B, R]`` bool from patch SAE activations ``[B, R, C]``.
-
-    Marks a patch as foreground when at least ``min_active`` latents fire AND its activation-weighted
-    mean within-image concept frequency (commonness) is at most ``max_commonness`` (background
-    concepts cover most patches and score high).
-    """
-    on = (z > 0).float()
-    active_count = on.sum(-1)
-    freq = on.mean(dim=1, keepdim=True)  # [B, 1, C]
-    common = (z.clamp(min=0) * freq).sum(-1) / z.clamp(min=0).sum(-1).clamp(min=1e-8)
-    return (active_count >= min_active) & (common <= max_commonness)
+    return torch.stack(out_regions), out_shares
 
 
 def _pool_region(z_region, mode="top2"):
@@ -240,95 +253,132 @@ def _pool_region(z_region, mode="top2"):
     raise ValueError(f"unknown pool mode {mode!r}; expected 'top2', 'max', or 'mean'")
 
 
-@torch.no_grad()
-def extract_regions(model, loader, layer, device, sae=None, region_layer=None, use_sae_recon=False,
-                    use_sae_fg=False, pool="top2", tau_split=0.45, max_regions=10, min_patches=None,
-                    max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=-0.05, shadow_ratio=0.65):
-    """Discover unsupervised regions over a split and (optionally) pool SAE concepts per region.
+def extract_regions(model, loader, layer, device, sae=None, region_layer=None, filter_attr=True,
+                    pool="top2", n_seeds=36, spatial_weight=1.0, n_iters=10, merge_sim=0.55,
+                    min_patches=None, max_regions=10, min_density=0.5, min_share=0.25):
+    """Discover domain-agnostic regions over a split and (optionally) pool SAE concepts per region.
+
+    Uses Feature-SLIC + semantic RAG merging across the entire image, then (when ``filter_attr=True``)
+    keeps the regions that carry the classifier's own patch attribution (straight-through SAE
+    ``|z * grad|`` when ``sae`` is given, else ``|tokens * grad|``).
 
     Args:
         model (toolbox.torch.VisionModel): The classifier.
         loader (DataLoader): Unshuffled loader (outputs follow its order).
         layer (str): Layer where the SAE encodes patch concepts (and default layer for region discovery).
         device (torch.device): Device to run on.
-        sae (toolbox.torch.SparseAutoencoder, optional): If given, pools SAE concept strengths per region.
-        region_layer (str, optional): Separate layer whose tokens drive region discovery (e.g. an earlier
-            block like ``blocks.6`` with sharper local boundaries while pooling ``blocks.8`` SAE concepts).
-        use_sae_recon (bool): Run region discovery on ``sae(tokens)[0]`` instead of raw ``tokens``.
-        use_sae_fg (bool): Use `sae_foreground` instead of `border_foreground` for Stage 1.
+        sae (toolbox.torch.SparseAutoencoder, optional): If given, pools SAE concept strengths per region
+            and uses straight-through SAE attribution for region filtering.
+        region_layer (str, optional): Separate layer whose tokens drive Feature-SLIC + RAG merging.
+        filter_attr (bool): Filter whole-image regions by classifier attribution (default True).
         pool (str): Per-region concept pooling: ``"top2"`` (mean of top-2 patches, default), ``"max"``,
             or ``"mean"``.
-        tau_split, max_regions, min_patches, max_area, max_border, split_ncut, fg_bias, shadow_ratio:
-            Passed to `maskcut_image`.
+        n_seeds, spatial_weight, n_iters, merge_sim, min_patches, max_regions, min_density, min_share:
+            Passed to `partition_regions`.
 
     Returns:
-        dict: ``regions`` ``[N, R]`` long (``-1`` background, ``0..K-1`` per image), ``grid``
-        ``(rows, cols)``, ``n_regions`` ``[N]`` long, ``logits`` ``[N, classes]``, ``labels`` ``[N]``,
-        plus flat region-table tensors of length ``M = sum(n_regions)``: ``image_idx``, ``region_id``,
-        ``area``, ``cy``, ``cx``, ``y_bottom``, and (when ``sae`` is given) ``strength`` ``[M, C]``.
+        dict: ``regions`` ``[N, R]`` long (``-1`` dropped unattributed background, ``0..K-1`` ranked
+        by descending attribution), ``grid`` ``(rows, cols)``, ``n_regions`` ``[N]`` long, ``logits``
+        ``[N, classes]``, ``labels`` ``[N]``, plus flat region-table tensors of length
+        ``M = sum(n_regions)``: ``image_idx``, ``region_id``, ``area``, ``attr_share``, ``cy``,
+        ``cx``, ``y_bottom``, and (when ``sae`` is given) ``strength`` ``[M, C]``.
     """
     model.eval()
     if sae is not None:
         sae.eval()
     reg_layer = region_layer or layer
-    read_layers = sorted({layer, reg_layer})
 
     all_regions, all_logits, all_labels = [], [], []
-    image_idx, region_id, area_list, cy_list, cx_list, ybot_list, strength_list = [], [], [], [], [], [], []
+    image_idx, region_id, area_list, share_list = [], [], [], []
+    cy_list, cx_list, ybot_list, strength_list = [], [], [], []
     grid = None
     offset = 0
 
     for batch in loader:
         x = batch["image"].to(device)
-        out = model.run_with_features(x, layers=read_layers)
-        tokens, grid = model.spatial_tokens(out.features[layer])
-        cut_tokens, reg_grid = model.spatial_tokens(out.features[reg_layer])
-        if reg_grid != grid:
-            raise ValueError(f"region_layer grid {reg_grid} does not match layer grid {grid}")
+        captured = {}
+
+        if filter_attr:
+            def sae_hook(activation):
+                tokens, g = model.spatial_tokens(activation)
+                captured["grid"] = g
+                captured["layer_tokens"] = tokens.detach()
+                if sae is not None:
+                    with torch.no_grad():
+                        z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x), tokens.shape[1], -1)
+                    z = z.requires_grad_()
+                    captured["z"] = z
+                    part = z @ sae.W_dec
+                    return _replace_tokens(model, activation, tokens + (part - part.detach()).to(tokens.dtype))
+                t = tokens.detach().requires_grad_()
+                captured["t"] = t
+                return _replace_tokens(model, activation, t)
+
+            interventions = {layer: sae_hook}
+            if reg_layer != layer:
+                def reg_hook(activation):
+                    rt, rg = model.spatial_tokens(activation)
+                    captured["reg_tokens"] = rt.detach()
+                    captured["reg_grid"] = rg
+                    return activation
+                interventions[reg_layer] = reg_hook
+
+            with torch.enable_grad(), model.intervene(interventions):
+                logits = model(x)
+                target = logits.argmax(-1)
+                score = (logits[torch.arange(len(target), device=logits.device), target] - logits.mean(-1)).sum()
+                leaf = captured["z"] if sae is not None else captured["t"]
+                grad = torch.autograd.grad(score, leaf)[0]
+            patch_attr = (leaf.detach().float() * grad.detach().float()).abs().sum(-1)  # [B, R]
+            z = captured["z"].detach() if sae is not None else None
+            grid = captured["grid"]
+            cut_tokens = captured.get("reg_tokens", captured["layer_tokens"])
+            if "reg_grid" in captured and captured["reg_grid"] != grid:
+                raise ValueError(f"region_layer grid {captured['reg_grid']} does not match layer grid {grid}")
+        else:
+            with torch.no_grad():
+                out = model.run_with_features(x, layers=sorted({layer, reg_layer}))
+                logits = out.logits
+                tokens, grid = model.spatial_tokens(out.features[layer])
+                cut_tokens, reg_grid = model.spatial_tokens(out.features[reg_layer])
+                if reg_grid != grid:
+                    raise ValueError(f"region_layer grid {reg_grid} does not match layer grid {grid}")
+                z = (sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x), tokens.shape[1], -1)
+                     if sae is not None else None)
+            patch_attr = None
+
         rows, cols = grid
         r = rows * cols
-
-        z = None
-        if sae is not None:
-            flat = tokens.float().reshape(-1, tokens.shape[-1])
-            if use_sae_recon:
-                recon_flat, z_flat = sae(flat)
-                if reg_layer == layer:
-                    cut_tokens = recon_flat.view_as(tokens)
-            else:
-                z_flat = sae.encode(flat)
-            z = z_flat.view(len(x), r, -1)
-
-        fg_batch = sae_foreground(z) if (use_sae_fg and z is not None) else None
+        batch_regions, batch_shares = partition_regions(
+            cut_tokens, grid, patch_attr=patch_attr, n_seeds=n_seeds, spatial_weight=spatial_weight,
+            n_iters=n_iters, merge_sim=merge_sim, min_patches=min_patches, max_regions=max_regions,
+            min_density=min_density, min_share=min_share,
+        )
 
         ys = torch.arange(rows, dtype=torch.float32) / max(rows - 1, 1)
         xs = torch.arange(cols, dtype=torch.float32) / max(cols - 1, 1)
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
         yy_flat, xx_flat = yy.reshape(-1), xx.reshape(-1)
 
-        batch_regions = []
         for b in range(len(x)):
-            fg = fg_batch[b] if fg_batch is not None else None
-            reg = maskcut_image(
-                cut_tokens[b], grid, tau_split=tau_split, max_regions=max_regions,
-                min_patches=min_patches, max_area=max_area, max_border=max_border,
-                split_ncut=split_ncut, fg_bias=fg_bias, shadow_ratio=shadow_ratio, foreground=fg,
-            )
-            batch_regions.append(reg)
-            n_reg = int(reg.max().item()) + 1
-            for rid in range(n_reg):
+            reg = batch_regions[b]
+            shares = batch_shares[b]
+            for rid, sh in enumerate(shares):
                 mask = reg == rid
+                if not mask.any():
+                    continue
                 image_idx.append(offset + b)
                 region_id.append(rid)
                 area_list.append(float(mask.sum().item()) / r)
+                share_list.append(sh)
                 cy_list.append(float(yy_flat[mask].mean().item()))
                 cx_list.append(float(xx_flat[mask].mean().item()))
                 ybot_list.append(float(yy_flat[mask].max().item()))
                 if z is not None:
                     strength_list.append(_pool_region(z[b, mask.to(z.device)], mode=pool).cpu())
 
-        all_regions.append(torch.stack(batch_regions))
-        all_logits.append(out.logits.detach().cpu())
+        all_regions.append(batch_regions)
+        all_logits.append(logits.detach().cpu())
         all_labels.append(torch.as_tensor(batch["label"]))
         offset += len(x)
 
@@ -343,6 +393,7 @@ def extract_regions(model, loader, layer, device, sae=None, region_layer=None, u
         "image_idx": torch.tensor(image_idx, dtype=torch.long),
         "region_id": torch.tensor(region_id, dtype=torch.long),
         "area": torch.tensor(area_list, dtype=torch.float32),
+        "attr_share": torch.tensor(share_list, dtype=torch.float32),
         "cy": torch.tensor(cy_list, dtype=torch.float32),
         "cx": torch.tensor(cx_list, dtype=torch.float32),
         "y_bottom": torch.tensor(ybot_list, dtype=torch.float32),
@@ -355,10 +406,10 @@ def extract_regions(model, loader, layer, device, sae=None, region_layer=None, u
 
 @torch.no_grad()
 def region_faithfulness(model, loader, layer, regions, device):
-    """Verify whether the classifier's decision lives inside the discovered unsupervised regions.
+    """Verify whether the classifier's decision lives inside the discovered regions.
 
-    Mean-ablates background patches (``regions == -1``) to measure ``regions_only`` fidelity &
-    accuracy, and mean-ablates region patches (``regions >= 0``) to measure ``background_only``.
+    Mean-ablates dropped patches (``regions == -1``) to measure ``regions_only`` fidelity & accuracy,
+    and mean-ablates kept region patches (``regions >= 0``) to measure ``background_only``.
     """
     model.eval()
     base_preds, labels = [], []
@@ -444,9 +495,9 @@ def binding_ceiling(reg_train, reg_test, concept_ids, threshold=0.0, tree_depth=
     """Measure how much test fidelity & accuracy is recovered by binding concepts to the same region.
 
     Compares linear and depth-``tree_depth`` CART probes predicting the classifier's output from:
-    1. **Image bag** (``exists r: c(r)`` — no object binding, analogous to global ``amax``);
-    2. **Region-bound pairs** (``exists r: c(r)`` plus ``exists r: c1(r) & c2(r)``);
-    3. **Continuous region max** (``max_r strength(r, c)`` — sanity check against binary threshold).
+    1. **Continuous region max** (``max_r strength(r, c)`` — sanity check against binary threshold);
+    2. **Image bag** (``exists r: c(r)`` — no object binding, analogous to global ``amax``);
+    3. **Region-bound pairs** (``exists r: c(r)`` plus ``exists r: c1(r) & c2(r)``).
 
     Args:
         reg_train (dict): `extract_regions` output on ``train`` (with ``sae``).
@@ -472,7 +523,6 @@ def binding_ceiling(reg_train, reg_test, concept_ids, threshold=0.0, tree_depth=
     bag_tr, pair_tr = _region_bag_and_pairs(reg_train, concept_ids, thresholds)
     bag_te, pair_te = _region_bag_and_pairs(reg_test, concept_ids, thresholds)
 
-    # Also continuous max over regions for reference
     def reg_cont_max(reg_out):
         n_img = len(reg_out["logits"])
         out = np.zeros((n_img, len(concept_ids)), dtype=np.float32)
