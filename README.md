@@ -12,20 +12,25 @@ Rules that explain a trained image classifier, learned over the concepts of spar
 3. **Concepts per image** (`concepts.encode`): per layer, each concept's strength (largest activation
    over the patches) and attribution to the predicted class (gradient x activation for its logit minus
    the mean logit, summed over the patches).
-4. **Relevant concepts** (`concepts.relevance`): per class, the concepts with the largest mean
-   attribution over the images predicted as the class.
-5. **Rules** (`rules.learn_rules`): Popper learns, per class, rules over the relevant concepts'
-   presence that reproduce the classifier's predictions.
-6. **Removal examples** (`removal.removal_examples`): on the training images, concepts that always occur
-   together cannot be told apart. For an image and a concept present in it, the patches where the
-   concept is on (widened by a ring) are inpainted with ROAD's noisy linear imputation (Rong et al.,
-   2022); the edited image, read again by the classifier and the SAEs, is one more example with the
-   classifier's new prediction. The same holes at random places are the control. Inpainting cannot
-   separate concepts of the same object (e.g. *gray* and *cube*), so `removal.group_removal_examples`
-   also removes concepts at their layers (their decoder contribution, the rest of the activation kept)
-   and reads the image again at every layer. A single concept is rebuilt by the later layers or
-   replaced by the others, so groups are removed: for an image predicted as class k, all of k's
-   relevant concepts, all of them but one, and each other class's relevant concepts that are not k's.
+4. **Relevant concepts** (`concepts.relevance`, `concepts.select_concepts`): per class, the concepts
+   with the largest mean attribution over the images predicted as the class, deduplicated by
+   activation correlation so correlated twins do not crowd out distinct concepts.
+5. **Rules** (`rules.fit_thresholds`, `rules.learn_rules`, `rules.RuleSet`): concepts are binarized
+   with per-concept MI-optimal thresholds; Popper learns, per class, a compact balanced task (with
+   targeted negated inhibitory predicates) reproducing the classifier's predictions, and `RuleSet`
+   resolves multi-class predictions as a precision-ordered decision list.
+6. **Removal examples** (`removal.removal_examples`, `removal.group_removal_examples`): on the
+   training images, concepts that always occur together cannot be told apart. For an image and a
+   concept present in it, the patches where the concept is on (widened by a ring) are inpainted with
+   ROAD's noisy linear imputation (Rong et al., 2022; downsampled harmonic solve by default for
+   speed); the edited image, read again by the classifier and the SAEs without gradients, is one more
+   example with the classifier's new prediction. The same holes at random places are the control.
+   Inpainting cannot separate concepts of the same object (e.g. *gray* and *cube*), so
+   `removal.group_removal_examples` also removes concepts at their layers (their decoder
+   contribution, the rest of the activation kept) and reads the image again at every layer. A single
+   concept is rebuilt by the later layers or replaced by the others, so groups are removed: for an
+   image predicted as class k, all of k's relevant concepts, all of them but one, and each other
+   class's relevant concepts that are not k's.
 
 Steps 1 and 2 are the stages of `main.py`; `rules.ipynb` runs steps 3 to 6 and shows the relevant
 concepts and those in the rules where they are on in the images (`viz.py`).

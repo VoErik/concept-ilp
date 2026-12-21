@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from concepts import _replace_tokens
-from rules import fidelity, predicate, presence
+from rules import RuleSet, apply_thresholds, fidelity, fit_thresholds, predicate, presence
 
 
 def _to_numpy(x, dtype):
@@ -332,54 +332,6 @@ def tree_probe(x_train, y_train, x_test, max_depth=4, min_samples_leaf=5):
     return tree.predict(x_train), tree.predict(x_test)
 
 
-def fit_thresholds(out, concepts, targets, max_bins=64):
-    """Per-concept threshold maximizing mutual information ``I(strength > t; targets)`` on training data.
-
-    Args:
-        out (dict): `concepts.encode` output (training split).
-        concepts (Sequence[tuple[str, int]]): ``(layer, concept)`` pairs.
-        targets (torch.Tensor): ``[N]`` integer target predictions (e.g. ``out["logits"].argmax(-1)``).
-        max_bins (int): Candidate quantile thresholds per concept.
-
-    Returns:
-        torch.Tensor: ``[len(concepts)]`` thresholds (``inf`` for dead concepts).
-    """
-    y = _to_numpy(targets, np.int64)
-    n = len(y)
-    c = int(y.max()) + 1
-    counts = np.bincount(y, minlength=c).astype(np.float64)
-    thresholds = []
-    for layer, cid in concepts:
-        col = _to_numpy(out["strength"][layer][:, cid], np.float32)
-        ts = _candidate_thresholds(col, max_bins)
-        if len(ts) == 0:
-            thresholds.append(float("inf"))
-            continue
-        idx = np.searchsorted(ts, col, side="left")
-        bins = np.bincount(idx * c + y, minlength=(len(ts) + 1) * c).reshape(len(ts) + 1, c)
-        left = bins[:-1].cumsum(axis=0).astype(np.float64)
-        right = counts[None, :] - left
-        n_left = left.sum(axis=1, keepdims=True)
-        n_right = n - n_left
-
-        def term(joint, marg):
-            denom = marg * counts[None, :]
-            valid = (joint > 0) & (denom > 0)
-            res = np.zeros_like(joint)
-            res[valid] = (joint[valid] / n) * np.log((joint[valid] * n) / denom[valid])
-            return res.sum(axis=1)
-
-        mi = term(left, n_left) + term(right, n_right)
-        thresholds.append(float(ts[int(mi.argmax())]))
-    return torch.tensor(thresholds, dtype=torch.float32)
-
-
-def apply_thresholds(out, concepts, thresholds):
-    """Binarize ``concepts`` using per-concept ``thresholds`` (``strength > threshold``), ``[N, M]`` bool."""
-    return torch.stack([out["strength"][layer][:, c].float() > float(t) for (layer, c), t in zip(concepts, thresholds)],
-                       dim=1)
-
-
 def concept_diagnostics(out, relevant, concepts, present_fixed, present_mi):
     """Inspect selected concepts for within-class redundancy and binarization recall.
 
@@ -427,79 +379,44 @@ def concept_diagnostics(out, relevant, concepts, present_fixed, present_mi):
 
 
 def evaluate_rules(rules, present_train, pred_train, present_eval, pred_eval, labels_eval, names):
-    """Evaluate one-vs-rest `rules.Rules` as both per-class binary rules and a multi-class classifier.
+    """Evaluate one-vs-rest `rules.Rules` as both per-class binary rules and a multi-class `RuleSet`.
 
     Reports coverage (unique / abstain / conflict) and multi-class fidelity & accuracy under:
     - **strict**: predicts class ``k`` only when *exactly* class ``k``'s rule fires (abstentions and
       conflicts count as wrong);
-    - **resolved**: orders all clauses by descending training precision against ``pred_train``
-      (decision list) with the majority uncovered training class as fallback default.
+    - **resolved**: `rules.RuleSet` precision-ordered decision list fit on ``pred_train`` with
+      uncovered majority fallback.
     """
     classes = sorted(rules)
-    col = {name: j for j, name in enumerate(names)}
+    rule_set = RuleSet.fit(rules, present_train, pred_train, names)
 
-    def fire_matrix(present):
-        return torch.stack([rules[k].holds(present, names) for k in classes], dim=1)
-
-    fired_tr = fire_matrix(present_train)
-    fired_ev = fire_matrix(present_eval)
-
-    # Strict multi-class prediction (-1 on abstain or conflict)
-    def strict_predict(fired):
-        n_fired = fired.sum(1)
-        idx = fired.float().argmax(1)
-        pred = torch.tensor([classes[i] for i in idx.tolist()], dtype=torch.long)
-        pred[n_fired != 1] = -1
-        return pred
-
-    # Decision-list resolution fit strictly on training predictions
-    scored_clauses = []
-    for k in classes:
-        pos = pred_train == k
-        for body in rules[k].clauses:
-            hits = present_train[:, [col[p] for p in body]].all(1)
-            tp = int((hits & pos).sum().item())
-            total = int(hits.sum().item())
-            prec = tp / max(total, 1)
-            scored_clauses.append((prec, tp, k, body))
-    scored_clauses.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-    uncovered_tr = fired_tr.sum(1) == 0
-    pool = pred_train[uncovered_tr] if uncovered_tr.any() else pred_train
-    n_cls = max(max(classes), int(pred_train.max().item())) + 1
-    default_class = int(torch.bincount(pool, minlength=n_cls).argmax().item())
-
-    def resolved_predict(present):
-        pred = torch.full((len(present),), default_class, dtype=torch.long)
-        assigned = torch.zeros(len(present), dtype=torch.bool)
-        for _, _, k, body in scored_clauses:
-            hits = present[:, [col[p] for p in body]].all(1) & ~assigned
-            pred[hits] = k
-            assigned |= hits
-        return pred
-
-    strict_tr = strict_predict(fired_tr)
-    strict_ev = strict_predict(fired_ev)
-    res_tr = resolved_predict(present_train)
-    res_ev = resolved_predict(present_eval)
-
+    fired_ev = torch.stack([rules[k].holds(present_eval, names) for k in classes], dim=1)
     n_fired_ev = fired_ev.sum(1)
+
+    strict_tr = rule_set.strict_predict(present_train)
+    strict_ev = rule_set.strict_predict(present_eval)
+    res_tr = rule_set.predict(present_train)
+    res_ev = rule_set.predict(present_eval)
+
     per_class = {
         k: {
             "train": fidelity(rules[k], present_train, names, pred_train, k),
             "test": fidelity(rules[k], present_eval, names, pred_eval, k),
+            "seconds": getattr(rules[k], "seconds", 0.0),
+            "timed_out": getattr(rules[k], "timed_out", False),
         }
         for k in classes
     }
 
     return {
+        "rule_set": rule_set,
         "per_class": per_class,
         "coverage": {
             "unique": (n_fired_ev == 1).float().mean().item(),
             "abstain": (n_fired_ev == 0).float().mean().item(),
             "conflict": (n_fired_ev > 1).float().mean().item(),
         },
-        "default_class": default_class,
+        "default_class": rule_set.default_class,
         "strict": {
             "train_fidelity": (strict_tr == pred_train).float().mean().item(),
             "test_fidelity": (strict_ev == pred_eval).float().mean().item(),
@@ -522,7 +439,7 @@ def _score_probe(tr_pred, te_pred, y_tr, y_te, labels_te):
 
 
 def funnel_report(model, saes, data, train, test, relevant, concepts, references, threshold=0.5, rules_sets=None,
-                  device=None, tree_depth=4):
+                  present_train=None, present_test=None, device=None, tree_depth=4):
     """Run the full Phase 1 diagnostic funnel to pinpoint where classifier accuracy/fidelity is lost.
 
     Evaluates:
@@ -544,6 +461,9 @@ def funnel_report(model, saes, data, train, test, relevant, concepts, references
         references (dict[str, torch.Tensor]): Per-layer `rules.reference` on ``train``.
         threshold (float): Fixed threshold multiplier (default 0.5).
         rules_sets (dict[str, dict[int, rules.Rules]], optional): Named rule sets to evaluate.
+        present_train (torch.Tensor, optional): Presence matrix the rules were trained on (defaults
+            to fixed ``threshold * reference``).
+        present_test (torch.Tensor, optional): Matching test presence matrix for rule evaluation.
         device (torch.device, optional): Device for Rung 0 forward passes.
         tree_depth (int): Max depth of the CART probe ceiling.
 
@@ -559,8 +479,12 @@ def funnel_report(model, saes, data, train, test, relevant, concepts, references
     labels_te = test["labels"]
     names = [predicate(*lc) for lc in concepts]
 
+    per_cls_acc = ", ".join(
+        f"{data.classes[k]} {(pred_te[labels_te == k] == k).float().mean():.1%}"
+        for k in range(len(data.classes)) if (labels_te == k).any()
+    )
     print(f"Classifier: train acc {(pred_tr == labels_tr).float().mean():.1%}, "
-          f"test acc {(pred_te == labels_te).float().mean():.1%}\n")
+          f"test acc {(pred_te == labels_te).float().mean():.1%} ({per_cls_acc})\n")
 
     # Rung 0: hard SAE replacement + patch/prefix role
     test_loader = data.loader("test")
@@ -623,15 +547,18 @@ def funnel_report(model, saes, data, train, test, relevant, concepts, references
     # Rung 4: Popper rule sets
     rule_results = {}
     if rules_sets:
+        eval_p_tr = p_fixed_tr if present_train is None else present_train
+        eval_p_te = p_fixed_te if present_test is None else present_test
         print("\nRung 4 — Learned rules (strict one-vs-rest vs. decision-list resolved)")
         for rname, rset in rules_sets.items():
-            ev = evaluate_rules(rset, p_fixed_tr, pred_tr, p_fixed_te, pred_te, labels_te, names)
+            ev = evaluate_rules(rset, eval_p_tr, pred_tr, eval_p_te, pred_te, labels_te, names)
             rule_results[rname] = ev
             cov = ev["coverage"]
             st, rs = ev["strict"], ev["resolved"]
+            def_name = data.classes[ev["default_class"]] if ev["default_class"] < len(data.classes) else f"class {ev['default_class']}"
             print(f"  {rname}:")
             print(f"    test coverage: unique {cov['unique']:5.1%}, abstain {cov['abstain']:5.1%}, "
-                  f"conflict {cov['conflict']:5.1%} (default: {data.classes[ev['default_class']]})")
+                  f"conflict {cov['conflict']:5.1%} (default: {def_name})")
             print(f"    strict:   tr/te fid {st['train_fidelity']:5.1%}/{st['test_fidelity']:5.1%}, "
                   f"test acc {st['test_accuracy']:5.1%}")
             print(f"    resolved: tr/te fid {rs['train_fidelity']:5.1%}/{rs['test_fidelity']:5.1%}, "
@@ -639,8 +566,9 @@ def funnel_report(model, saes, data, train, test, relevant, concepts, references
             for k, pc in ev["per_class"].items():
                 cname = data.classes[k] if k < len(data.classes) else f"class {k}"
                 tr_f, te_f = pc["train"], pc["test"]
+                timing = f" ({pc['seconds']:.1f}s{' TIMEOUT' if pc['timed_out'] else ''})" if pc["seconds"] > 0 else ""
                 print(f"    {cname:<10} train P/R {tr_f['precision']:.2f}/{tr_f['recall']:.2f} | "
-                      f"test P/R {te_f['precision']:.2f}/{te_f['recall']:.2f}")
+                      f"test P/R {te_f['precision']:.2f}/{te_f['recall']:.2f}{timing}")
 
     return {
         "sae_replacement": r0,
