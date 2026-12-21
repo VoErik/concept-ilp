@@ -1,4 +1,10 @@
+from dataclasses import replace
+
 import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+from toolbox import OptimizerConfig, ScheduleConfig
+from toolbox.torch import Stepper, autocast, create_optimizer, create_scheduler, grad_scaler
 
 
 @torch.no_grad()
@@ -22,6 +28,130 @@ def _replace_tokens(model, activation, tokens):
         return tokens.reshape(activation.shape)
     b, d, h, w = activation.shape
     return tokens.reshape(b, h, w, d).permute(0, 3, 1, 2)
+
+
+def train_sae_e2e(model, sae, data, layers, cfg, device):
+    """End-to-end fine-tuning of ``sae`` through the frozen classifier (no ground-truth labels).
+
+    Hard-replaces spatial patch tokens at ``layers`` with ``sae(tokens)`` and minimizes normalized
+    reconstruction loss (FVU, plus Matryoshka prefix FVU if configured), temperature-scaled KL
+    divergence, and centered-logit MSE against the unmodified classifier's own outputs.
+
+    Args:
+        model (toolbox.torch.VisionModel): Frozen classifier.
+        sae (toolbox.torch.SparseAutoencoder): SAE to fine-tune in-place.
+        data (data.Data): Dataset (uses the training split without augmentation).
+        layers (Sequence[str]): Layer(s) where ``sae`` replaces spatial tokens.
+        cfg (config.ConceptConfig): Stage settings (uses ``e2e_*``, ``*_coef``, ``kl_temp``,
+            ``precision``, ``seed``).
+        device (torch.device): Device to train on.
+    """
+    model.eval().requires_grad_(False)
+    sae.to(device).train().requires_grad_(True)
+    layers = list(layers)
+    drop_last = len(data.train) >= cfg.e2e_batch_size
+    loader = replace(data, batch_size=cfg.e2e_batch_size).loader(
+        "train", augment=False, shuffle=True, drop_last=drop_last, seed=cfg.seed
+    )
+    total_steps = max(1, cfg.e2e_epochs * len(loader))
+    e2e_optim = OptimizerConfig(
+        name="adam",
+        lr=cfg.e2e_lr,
+        weight_decay=0.0,
+        grad_clip_norm=1.0,
+        schedule=ScheduleConfig(name="cosine", warmup_steps=min(100, total_steps // 10), min_ratio=0.05),
+    )
+    optimizer = create_optimizer(sae, e2e_optim)
+    scheduler = create_scheduler(optimizer, e2e_optim, total_steps=total_steps)
+    stepper = Stepper.from_config(optimizer, e2e_optim, scheduler=scheduler, scaler=grad_scaler(device, cfg.precision))
+
+    prefixes = [m for m in (getattr(sae.cfg, "matryoshka", None) or ()) if m < sae.cfg.n_latents]
+    l1_coef = float(getattr(sae.cfg, "l1_coef", 0.0) or 0.0)
+    normalize_decoder = bool(getattr(sae.cfg, "normalize_decoder", False))
+    temp = float(cfg.kl_temp)
+
+    bar = tqdm(total=len(loader))
+    for epoch in range(cfg.e2e_epochs):
+        sae.train()
+        bar.reset()
+        bar.set_description(f"e2e {epoch + 1}/{cfg.e2e_epochs}")
+        tot_loss = tot_fvu = tot_kl = tot_logit = 0.0
+        hits = seen = 0
+        for batch in loader:
+            images = batch["image"].to(device)
+            with torch.no_grad(), autocast(device, cfg.precision):
+                base_logits = model(images)
+
+            captured = {}
+
+            def make_hook(layer):
+                def fn(activation):
+                    tokens, _ = model.spatial_tokens(activation)
+                    flat = tokens.float().reshape(-1, tokens.shape[-1])
+                    with torch.amp.autocast(device_type=device.type, enabled=False):
+                        recon_flat, z_flat = sae(flat)
+                    captured[layer] = (flat.detach(), recon_flat, z_flat)
+                    recon = recon_flat.view_as(tokens)
+                    return _replace_tokens(model, activation, recon.to(tokens.dtype))
+                return fn
+
+            with autocast(device, cfg.precision):
+                with model.intervene({layer: make_hook(layer) for layer in layers}):
+                    sae_logits = model(images)
+
+            sae_logits_f = sae_logits.float()
+            base_logits_f = base_logits.float()
+
+            recon_losses, fvu_vals, l1_losses = [], [], []
+            for flat, recon_flat, z_flat in captured.values():
+                denom = (flat - flat.mean(0, keepdim=True)).pow(2).mean().clamp(min=1e-6)
+                fvu = (recon_flat - flat).pow(2).mean() / denom
+                fvu_vals.append(fvu.detach())
+                layer_losses = [fvu]
+                if prefixes and hasattr(sae, "W_dec"):
+                    for m in prefixes:
+                        prefix_recon = recon_flat - (z_flat[:, m:] @ sae.W_dec[m:])
+                        layer_losses.append((prefix_recon - flat).pow(2).mean() / denom)
+                recon_losses.append(sum(layer_losses) / len(layer_losses))
+                if l1_coef > 0:
+                    l1_losses.append(l1_coef * z_flat.abs().sum(-1).mean())
+
+            recon_loss = sum(recon_losses) / len(recon_losses)
+            fvu_mean = sum(fvu_vals) / len(fvu_vals)
+            l1_loss = sum(l1_losses) / len(l1_losses) if l1_losses else recon_loss.new_zeros(())
+
+            kl_loss = (temp * temp) * F.kl_div(
+                F.log_softmax(sae_logits_f / temp, dim=-1),
+                F.softmax(base_logits_f / temp, dim=-1),
+                reduction="batchmean",
+            )
+            sae_centered = sae_logits_f - sae_logits_f.mean(-1, keepdim=True)
+            base_centered = base_logits_f - base_logits_f.mean(-1, keepdim=True)
+            logit_loss = F.mse_loss(sae_centered, base_centered)
+
+            loss = cfg.recon_coef * recon_loss + cfg.kl_coef * kl_loss + cfg.logit_coef * logit_loss + l1_loss
+            stepper.backward(loss)
+            if normalize_decoder and hasattr(sae, "W_dec"):
+                with torch.no_grad():
+                    sae.W_dec.data = F.normalize(sae.W_dec.data, dim=-1)
+
+            tot_loss += loss.item()
+            tot_fvu += fvu_mean.item()
+            tot_kl += kl_loss.item()
+            tot_logit += logit_loss.item()
+            hits += (sae_logits_f.argmax(-1) == base_logits_f.argmax(-1)).sum().item()
+            seen += len(images)
+            bar.update()
+            bar.set_postfix(
+                fvu=f"{tot_fvu / bar.n:.3f}",
+                kl=f"{tot_kl / bar.n:.3f}",
+                fid=f"{hits / seen:.3f}",
+            )
+        n = len(loader)
+        bar.write(f"e2e {epoch + 1}/{cfg.e2e_epochs}  loss {tot_loss / n:.4f}  fvu {tot_fvu / n:.3f}  "
+                  f"kl {tot_kl / n:.4f}  logit_mse {tot_logit / n:.4f}  train fid {hits / seen:.4f}")
+    bar.close()
+    sae.eval()
 
 
 def encode(model, saes, loader, device, attribution=True):

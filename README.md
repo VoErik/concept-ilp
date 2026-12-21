@@ -5,10 +5,13 @@ Rules that explain a trained image classifier, learned over the concepts of spar
 
 1. **Classifier**: any timm model as a toolbox `VisionModel` (default: DINOv2 ViT-S/14 with 4
    registers, fine-tuned; `classifier.backbone_lr=0` trains only the head).
-2. **SAEs**: trained on the classifier's patch activations at `layers`, one SAE per layer or, with
-   `shared=true`, one SAE on the vectors of all of them (same width). The SAE is the toolbox's
-   (`SAEConfig`; default TopK, 1024 concepts, 8 per patch); `sae.matryoshka=[64,256]` adds the
-   Matryoshka loss over those prefix sizes.
+2. **SAEs**: trained on the classifier's patch activations at `layers` (default `blocks.8`), one SAE
+   per layer or, with `shared=true`, one SAE on the vectors of all of them (same width). The SAE is
+   the toolbox's (`SAEConfig`; default TopK, 1024 concepts, 8 per patch, `aux_k=32`,
+   `matryoshka=[64,256]`; BatchTopK / ReLU are also available via `sae.activation`). After the fast
+   cached-activation warm-start (`steps`), `concepts.train_sae_e2e` (`e2e_epochs > 0`) fine-tunes
+   each SAE end-to-end by hard-replacing the layer's patch tokens in the frozen classifier and
+   matching its own logits (KL + centered-logit MSE, no ground-truth labels) alongside FVU.
 3. **Concepts per image** (`concepts.encode`): per layer, each concept's strength (largest activation
    over the patches) and attribution to the predicted class (gradient x activation for its logit minus
    the mean logit, summed over the patches).
@@ -39,7 +42,9 @@ concepts and those in the rules where they are on in the images (`viz.py`).
 uv sync
 uv run main.py all                                            # both stages, settings from config.yaml
 uv run main.py classifier out=runs/hans3
-uv run main.py concepts runs/hans3 out=runs/hans3/concepts 'layers=[blocks.8,blocks.10]' 'sae.matryoshka=[64,256]'
+uv run main.py concepts runs/hans3 out=runs/hans3/concepts_e2e 'layers=[blocks.8]'
+# Or e2e fine-tune an existing SAE checkpoint directly (skipping cached warm-start):
+uv run main.py concepts runs/hans3 out=runs/hans3/concepts_e2e 'layers=[blocks.8]' steps=0 sae.checkpoint_path=runs/hans3/concepts/sae_blocks.8.pt
 ```
 
 Settings are in `config.yaml`, one section per stage (documented by the dataclasses in `config.py`);

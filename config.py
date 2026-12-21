@@ -49,6 +49,10 @@ class ClassifierConfig:
 class ConceptConfig:
     """Stage ``concepts``: train SAEs on the classifier's patch activations at some layers.
 
+    Stage 2a warm-starts each SAE on cached patch activations (`steps`, fast); Stage 2b optionally
+    fine-tunes it end-to-end (`e2e_epochs > 0`) by hard-replacing the layer's spatial tokens in the
+    frozen classifier and matching its own logits (KL + centered-logit MSE, no ground-truth labels).
+
     Attributes:
         model: Folder of a trained classifier (the positional argument).
         out: Output folder (required).
@@ -58,20 +62,40 @@ class ConceptConfig:
             the same width); otherwise one SAE per layer.
         sae: The SAE (``toolbox.torch.SAEConfig``; ``matryoshka`` for the Matryoshka loss); ``d_in``
             is set from the layer, and ``dead_after`` is capped at the number of training vectors.
-        steps: SAE training steps.
-        batch_size: Activation vectors per step.
-        optim: SAE optimizer.
+        steps: Warm-start SAE training steps on cached activations (0 skips warm-start; requires
+            ``sae.checkpoint_path``).
+        batch_size: Activation vectors per warm-start step.
+        optim: Warm-start SAE optimizer.
+        e2e_epochs: End-to-end fine-tuning epochs through the frozen classifier (0 disables e2e).
+        e2e_batch_size: Images per end-to-end step.
+        e2e_lr: Learning rate for end-to-end fine-tuning (Adam with cosine decay).
+        recon_coef: Weight on normalized reconstruction loss (FVU, plus Matryoshka prefixes).
+        kl_coef: Weight on temperature-scaled KL divergence to the frozen classifier's predictions.
+        logit_coef: Weight on MSE between centered SAE-replaced logits and unmodified logits.
+        kl_temp: Softmax temperature for the KL term (softens confident training predictions).
+        precision: Precision for the frozen classifier forward/backward during e2e (``"bf16"``,
+            ``"fp16"``, or ``"fp32"``); the SAE itself always runs in fp32.
         seed: Random seed.
     """
 
     model: str = ""
     out: str = ""
-    layers: list[str] = field(default_factory=lambda: ["blocks.10"])
+    layers: list[str] = field(default_factory=lambda: ["blocks.8"])
     shared: bool = False
-    sae: SAEConfig = field(default_factory=lambda: SAEConfig(d_in=0, n_latents=1024, activation="topk", k=8))
+    sae: SAEConfig = field(default_factory=lambda: SAEConfig(
+        d_in=0, n_latents=1024, activation="topk", k=8, aux_k=32, dead_after=200000, matryoshka=[64, 256]
+    ))
     steps: int = 20000
     batch_size: int = 1024
     optim: OptimizerConfig = field(default_factory=lambda: OptimizerConfig(name="adam", lr=1e-3))
+    e2e_epochs: int = 10
+    e2e_batch_size: int = 32
+    e2e_lr: float = 3e-4
+    recon_coef: float = 1.0
+    kl_coef: float = 1.0
+    logit_coef: float = 0.1
+    kl_temp: float = 2.0
+    precision: str = "bf16"
     seed: int = 0
 
 

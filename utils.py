@@ -23,9 +23,10 @@ from toolbox.torch import (
 )
 
 import clevr  # noqa: F401  (registers clevr_hans)
-from concepts import cache_activations
+from concepts import cache_activations, train_sae_e2e
 from config import ClassifierConfig, ConceptConfig
 from data import build_split, load_data
+from diagnose import sae_replacement
 
 
 def load_classifier(model_dir, dev=None):
@@ -124,23 +125,50 @@ def train_classifier(cfg):
     print(f"test accuracy {accuracy(model, data.loader('test'), dev, cfg.precision):.4f}")
 
 def train_concepts(cfg):
-    """Stage 2: train SAEs on the training images' patch activations, one per layer or one shared."""
+    """Stage 2: train SAEs on the training images' patch activations, one per layer or one shared,
+    optionally followed by end-to-end logit-matching fine-tuning through the frozen classifier."""
     seed_everything(cfg.seed)
     _, model, data = load_classifier(cfg.model)
     dev = next(model.parameters()).device
     out_dir = Path(cfg.out)
     groups = {"sae.pt": cfg.layers} if cfg.shared else {f"sae_{layer}.pt": [layer] for layer in cfg.layers}
+    test_loader = data.loader("test")
     for name, layers in groups.items():
-        acts = torch.cat(list(cache_activations(model, data.loader("train"), layers, dev).values()))
-        print(f"{name}: {len(acts)} activation vectors of dimension {acts.shape[1]} at {', '.join(layers)}")
-        try:
-            acts = acts.to(dev)
-        except torch.cuda.OutOfMemoryError:
-            pass #sample from CPU memory
-        sae = create_sae(replace(cfg.sae, d_in=acts.shape[1], dead_after=min(cfg.sae.dead_after, len(acts)))).to(dev)
-        train_sae(sae, activation_batches(acts, cfg.batch_size, seed=cfg.seed, device=dev), cfg.steps, cfg.optim)
+        if cfg.steps > 0:
+            acts = torch.cat(list(cache_activations(model, data.loader("train"), layers, dev).values()))
+            print(f"{name}: {len(acts)} activation vectors of dimension {acts.shape[1]} at {', '.join(layers)}")
+            try:
+                acts = acts.to(dev)
+            except torch.cuda.OutOfMemoryError:
+                pass #sample from CPU memory
+            sae = create_sae(replace(cfg.sae, d_in=acts.shape[1], dead_after=min(cfg.sae.dead_after, len(acts)))).to(dev)
+            train_sae(sae, activation_batches(acts, cfg.batch_size, seed=cfg.seed, device=dev), cfg.steps, cfg.optim)
+            del acts
+        elif cfg.sae.checkpoint_path:
+            ckpt = Path(cfg.sae.checkpoint_path)
+            ckpt = ckpt / name if ckpt.is_dir() else ckpt
+            print(f"{name}: loading {ckpt} for {', '.join(layers)}")
+            sae = SparseAutoencoder.load(ckpt, dev)
+        else:
+            raise ValueError("steps=0 requires sae.checkpoint_path")
+
+        sae.eval()
+        pre = sae_replacement(model, {layer: sae for layer in layers}, test_loader, dev)
+        tag = "before e2e" if cfg.e2e_epochs > 0 else "test"
+        for layer in layers:
+            s = pre["per_layer"][layer]
+            print(f"  {layer} ({tag}): FVU {s['fvu']:.3f}, active {s['active_frac']:.1%}, "
+                  f"hard-SAE fid {s['fidelity']:.1%}, acc {s['accuracy']:.1%}")
+
+        if cfg.e2e_epochs > 0:
+            train_sae_e2e(model, sae, data, layers, cfg, dev)
+            post = sae_replacement(model, {layer: sae for layer in layers}, test_loader, dev)
+            for layer in layers:
+                s = post["per_layer"][layer]
+                print(f"  {layer} (after e2e):  FVU {s['fvu']:.3f}, active {s['active_frac']:.1%}, "
+                      f"hard-SAE fid {s['fidelity']:.1%}, acc {s['accuracy']:.1%}")
+
         sae.save(out_dir / name, extra={"layers": layers})
-        del acts
     save_yaml(cfg, out_dir / "config.yaml")
 
 def run_all(cfg):

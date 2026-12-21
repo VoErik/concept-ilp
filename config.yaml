@@ -49,20 +49,22 @@ classifier:
   seed: 0
 concepts:
   layers:
-  - blocks.6
+  - blocks.8
   shared: false
   sae:
     d_in: 0
-    n_latents: 128
+    n_latents: 1024
     activation: topk
-    k: 4
+    k: 8
     l1_coef: 0.0
-    aux_k: 0
+    aux_k: 32
     aux_coef: 0.03125
-    dead_after: 10000000
+    dead_after: 200000
     normalize_decoder: true
     threshold_momentum: 0.99
-    matryoshka: null
+    matryoshka:
+    - 64
+    - 256
     checkpoint_path: null
   steps: 20000
   batch_size: 1024
@@ -89,4 +91,12 @@ concepts:
       min_ratio: 0.0
       milestones: []
       gamma: 0.1
+  e2e_epochs: 10
+  e2e_batch_size: 32
+  e2e_lr: 0.0003
+  recon_coef: 1.0
+  kl_coef: 1.0
+  logit_coef: 0.1
+  kl_temp: 2.0
+  precision: bf16
   seed: 0
