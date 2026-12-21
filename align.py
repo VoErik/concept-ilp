@@ -1,75 +1,164 @@
 import copy
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy import ndimage
-from tqdm import tqdm
-from toolbox import OptimizerConfig, ScheduleConfig, save_yaml
-from toolbox.torch import Stepper, autocast, create_optimizer, create_scheduler, grad_scaler, save_weights
+from tqdm.auto import tqdm
 
-from concepts import _replace_tokens, find_concept_cluster
+from toolbox.config import save_yaml
+from toolbox.torch import (
+    OptimizerConfig,
+    ScheduleConfig,
+    Stepper,
+    autocast,
+    create_optimizer,
+    create_scheduler,
+    grad_scaler,
+)
 
-
-@dataclass
-class ReplaceEdit:
-    """Rule correction: broaden/replace a confounded concept with one or more broader/sibling concepts
-    for ``class_id``.
-
-    Example: ``ReplaceEdit(class_id=0, old_concept=23, new_concept=c_cube, keep_concepts=(36,))``
-    turns ``class0 :- large_cylinder, gray_cube`` into ``class0 :- large_cylinder, large_cube``.
-    ``new_concept`` may be a single ``int`` or a tuple/list of sibling concept IDs (e.g. if an SAE
-    split non-gray large cubes across several latents).
-
-    Attributes:
-        class_id: Target class whose rule is being corrected.
-        old_concept: Confounded/narrow SAE concept index to replace (e.g. *gray cube*).
-        new_concept: Broader or sibling SAE concept index(es) to generalize to.
-        keep_concepts: Required concepts kept in the rule (ablated in negative counterfactuals to
-            prevent shortcut whack-a-mole, and protected from being overwritten during transplant).
-    """
-
-    class_id: int
-    old_concept: int
-    new_concept: int | tuple[int, ...]
-    keep_concepts: tuple[int, ...] = ()
-
-    @property
-    def new_concepts(self):
-        return (self.new_concept,) if isinstance(self.new_concept, int) else tuple(self.new_concept)
+from concepts import find_concept_cluster
+from regions import partition_regions
+from removal import impute
+from rules import predicate
+from viz import denormalize
 
 
 @dataclass
-class DeleteEdit:
-    """Rule correction: remove a spurious concept (and all its correlated twins) from ``class_id``.
+class RuleEdit:
+    """Edited DNF logic rule for ``class_id`` over SAE concepts at ``layer``.
+
+    Each element of ``clauses`` is a conjunction (AND) of concept groups, where an ``int`` is a
+    single concept and a ``tuple[int, ...]`` is a disjunction (OR) of sibling concepts; multiple
+    clauses are combined with disjunction (OR):
+
+    - Broaden ``c23`` (*gray cube*) to ``c23 | c80 | c120`` (*any large cube*) while keeping ``c36``::
+
+        RuleEdit(class_id=0, clauses=[((23, 80, 120), 36)], remove=(23,))
+
+    - Pure deletion of a spurious concept ``c_bad`` while keeping ``c_keep``::
+
+        RuleEdit(class_id=0, clauses=[(c_keep,)], remove=(c_bad,))
 
     Attributes:
         class_id: Target class whose rule is being corrected.
-        bad_concept: Spurious SAE concept index to become invariant to (expanded to its correlated
-            cluster automatically).
-        keep_concepts: Required concepts kept in the rule (ablated in negative counterfactuals).
-        erase_mode: ``"both"`` (LEACE subspace erasure + spatial region clearing, default),
-            ``"leace"`` (subspace erasure only), or ``"region"`` (spatial region clearing only).
+        clauses: DNF rule body; each clause is a tuple of ``int`` or ``tuple[int, ...]``.
+        remove: Confounded/spurious concept ID(s) whose full object regions (plus correlated twins)
+            are erased/swapped in pixel-space counterfactuals.
+        threshold: Normalized concept strength (``s / ref``) where soft truth equals ``0.5``.
+        temp: Sigmoid steepness for soft concept truth.
     """
 
     class_id: int
-    bad_concept: int
-    keep_concepts: tuple[int, ...] = ()
-    erase_mode: str = "both"
+    clauses: list[tuple[int | tuple[int, ...], ...]]
+    remove: tuple[int, ...] = ()
+    threshold: float = 0.35
+    temp: float = 10.0
+
+    def normalized_clauses(self):
+        return [
+            [(item,) if isinstance(item, int) else tuple(item) for item in clause]
+            for clause in self.clauses
+        ]
+
+    def all_concepts(self):
+        cids = set(self.remove)
+        for clause in self.normalized_clauses():
+            for group in clause:
+                cids.update(group)
+        return sorted(cids)
+
+    def resolve_roles(self, train_strength, ref, labels):
+        """Infer ``(remove_cids, donor_cids, keep_cids)`` from the edited rule and training stats.
+
+        Concepts sharing a disjunction group with a ``remove`` concept, or active on fewer than
+        70% of class-``class_id`` training images, become ``donor_cids`` (transplanted from other
+        images); consistently active non-removed concepts become ``keep_cids``.
+        """
+        remove_set = set(self.remove)
+        clauses = self.normalized_clauses()
+        in_remove_group = set()
+        rule_cids = set()
+        for clause in clauses:
+            for group in clause:
+                gset = set(group)
+                rule_cids.update(gset)
+                if gset & remove_set:
+                    in_remove_group.update(gset - remove_set)
+
+        s_k = train_strength[labels == self.class_id].float()
+        donor_set = set(in_remove_group)
+        keep_set = set()
+        for cid in rule_cids - remove_set - in_remove_group:
+            rate = float((s_k[:, cid] >= self.threshold * ref[cid]).float().mean().item()) if len(s_k) else 0.0
+            if rate < 0.70:
+                donor_set.add(cid)
+            else:
+                keep_set.add(cid)
+        return tuple(sorted(remove_set)), tuple(sorted(donor_set)), tuple(sorted(keep_set))
+
+    def evaluate(self, strength, ref):
+        """Soft truth value ``r_k(x) in (0, 1)`` for each image from ``strength [B, C]`` and ``ref [C]``."""
+        clauses = self.normalized_clauses()
+        if not clauses:
+            return torch.zeros(len(strength), device=strength.device, dtype=torch.float32)
+        clause_ps = []
+        for clause in clauses:
+            group_ps = []
+            for group in clause:
+                idx = list(group)
+                u = strength[:, idx].float() / ref[idx].float().clamp(min=1e-6)
+                group_ps.append(torch.sigmoid(self.temp * (u - self.threshold)).amax(dim=-1))
+            clause_ps.append(torch.stack(group_ps, dim=-1).amin(dim=-1))
+        return torch.stack(clause_ps, dim=-1).amax(dim=-1)
+
+    def remove_prob(self, strength, ref):
+        """Soft probability that any concept in ``self.remove`` is active, ``[B]``."""
+        if not self.remove:
+            return torch.zeros(len(strength), device=strength.device, dtype=torch.float32)
+        idx = list(self.remove)
+        u = strength[:, idx].float() / ref[idx].float().clamp(min=1e-6)
+        return torch.sigmoid(self.temp * (u - self.threshold)).amax(dim=-1)
+
+    def format(self, layer):
+        """Human-readable logic string for logging."""
+        parts = []
+        for clause in self.normalized_clauses():
+            lits = []
+            for group in clause:
+                if len(group) == 1:
+                    lits.append(predicate(layer, group[0]))
+                else:
+                    lits.append("(" + " | ".join(predicate(layer, c) for c in group) + ")")
+            parts.append(" & ".join(lits))
+        return f"class{self.class_id} :- " + " ; ".join(parts)
 
 
-def _replace_with_prefix(model, activation, tokens, prefix=None):
-    """Replace spatial ``tokens`` (and optionally ViT prefix tokens) in ``activation``."""
-    if activation.dim() == 3:
-        n_prefix = activation.shape[1] - tokens.shape[1]
-        if prefix is not None and n_prefix > 0:
-            pre = prefix.to(device=activation.device, dtype=activation.dtype).expand(len(activation), -1, -1)
-        else:
-            pre = activation[:, :n_prefix]
-        return torch.cat([pre, tokens], dim=1)
-    return _replace_tokens(model, activation, tokens)
+def semantic_rule_loss(logits, class_id, rule_prob, valid_mask=None):
+    """Confidence-weighted semantic rule loss between classifier log-odds for ``class_id`` and soft rule truth.
+
+    Uses exact class-``class_id`` log-odds ``l_k - logsumexp(l_{-k})`` against ``rule_prob`` weighted
+    by ``|2 * r - 1|``: strongly supervises confident rule evaluations (``r -> 0`` or ``r -> 1``)
+    without vanishing gradients on confidently wrong predictions, and gives zero gradient when
+    ambiguous (``r = 0.5``).
+    """
+    other = torch.cat([logits[:, :class_id], logits[:, class_id + 1:]], dim=-1)
+    log_odds = logits[:, class_id] - torch.logsumexp(other, dim=-1)
+    r = rule_prob.detach().float().clamp(1e-4, 1.0 - 1e-4)
+    weight = (2.0 * r - 1.0).abs()
+    if valid_mask is not None:
+        weight = weight * valid_mask.float()
+    denom = weight.sum()
+    if denom < 1e-6:
+        return logits.new_zeros((), dtype=torch.float32)
+    bce = F.binary_cross_entropy_with_logits(log_odds.float(), r, reduction="none")
+    return (weight * bce).sum() / denom
 
 
 def freeze_upstream(model, layer, sample_image):
@@ -103,231 +192,546 @@ def freeze_upstream(model, layer, sample_image):
         p.grad = None
         if is_downstream:
             trainable += n
+    if trainable == 0:
+        raise RuntimeError(f"no parameters downstream of {layer}; cannot align")
     return trainable, total
 
 
-def _dilate_mask(mask_flat, grid, rings=1):
-    """Dilate ``[B, R]`` bool patch masks by ``rings`` rings of patches on ``grid``."""
-    if not rings:
-        return mask_flat
-    rows, cols = grid
-    m = mask_flat.float().view(-1, 1, rows, cols)
-    m = F.max_pool2d(m, 2 * rings + 1, stride=1, padding=rings)
-    return m.view(-1, rows * cols).bool()
+def _select_object_patches(region_map_2d, normed_2d, z_img, cids, ref, thresh_ratio=0.35,
+                           exclude_2d=None, max_area_frac=0.30, neighbor_sim=0.42, single_object=False):
+    """Expand concept activations ``cids`` to their whole unsupervised object region on ``[rows, cols]``.
+
+    Captures the entire object even when a concept only fires on one side/face by grabbing the peak
+    semantic region from `regions.partition_regions` plus any strongly overlapping or semantically
+    similar adjacent sub-region (e.g. a shaded face of the same object). When ``single_object=True``
+    (used for pixel cutouts), only regions 4-adjacent to the peak region are added so cutouts never
+    span two distant objects.
+    """
+    if not cids:
+        return None
+    rows, cols = region_map_2d.shape
+    total = rows * cols
+    idx = list(cids)
+    denom = np.maximum(ref[idx], 1e-6)
+    score_2d = (z_img[:, idx] / denom[None, :]).max(axis=1).reshape(rows, cols)
+    if exclude_2d is not None:
+        score_2d = np.where(exclude_2d, 0.0, score_2d)
+
+    active = score_2d >= thresh_ratio
+    if not active.any():
+        return None
+
+    py, px = np.unravel_index(int(np.argmax(score_2d)), (rows, cols))
+    peak_rid = int(region_map_2d[py, px])
+    peak_area = float((region_map_2d == peak_rid).sum()) / total if peak_rid >= 0 else 1.0
+
+    if peak_rid >= 0 and peak_area <= max_area_frac:
+        selected = {peak_rid}
+        peak_mask = region_map_2d == peak_rid
+        adj_rids = set(np.unique(region_map_2d[ndimage.binary_dilation(peak_mask)]).tolist()) - {-1}
+
+        for rid in np.unique(region_map_2d[active]).tolist():
+            if rid < 0 or rid in selected:
+                continue
+            if single_object and rid not in adj_rids:
+                continue
+            rmask = region_map_2d == rid
+            area = float(rmask.sum()) / total
+            if area > max_area_frac:
+                continue
+            if exclude_2d is not None and float((exclude_2d & rmask).sum()) / max(int(rmask.sum()), 1) > 0.30:
+                continue
+            hits = int((active & rmask).sum())
+            if hits >= max(2, int(0.15 * int(rmask.sum()))):
+                selected.add(rid)
+
+        # Merge directly adjacent small sub-regions with high semantic similarity (e.g. shaded faces)
+        mu_peak = normed_2d[peak_mask].mean(axis=0)
+        nrm = float(np.linalg.norm(mu_peak))
+        if nrm > 1e-8:
+            mu_peak = mu_peak / nrm
+            for nbr in adj_rids - selected:
+                nmask = region_map_2d == nbr
+                if float(nmask.sum()) / total > 0.15:
+                    continue
+                if exclude_2d is not None and float((exclude_2d & nmask).sum()) / max(int(nmask.sum()), 1) > 0.10:
+                    continue
+                mu_nbr = normed_2d[nmask].mean(axis=0)
+                nnrm = float(np.linalg.norm(mu_nbr))
+                if nnrm > 1e-8 and float(np.dot(mu_peak, mu_nbr / nnrm)) >= neighbor_sim:
+                    selected.add(nbr)
+
+        mask = np.isin(region_map_2d, list(selected))
+    else:
+        if single_object:
+            labeled, n_comp = ndimage.label(active)
+            if n_comp == 0:
+                return None
+            best = labeled[py, px]
+            mask = labeled == best if best > 0 else active
+        else:
+            mask = ndimage.binary_dilation(active, structure=np.ones((3, 3)))
+
+    if exclude_2d is not None:
+        mask = mask & ~exclude_2d
+    return mask if mask.any() else None
 
 
-def _largest_component(mask_2d):
-    """Return the largest 4-connected component of a 2D bool mask (or None if empty)."""
-    labeled, n_comp = ndimage.label(mask_2d)
+def _largest_center_px(mask_hw):
+    """Centroid ``(cy, cx)`` of the largest connected component of a ``[H, W]`` bool mask."""
+    labeled, n_comp = ndimage.label(mask_hw.numpy())
     if n_comp == 0:
         return None
-    sizes = np.bincount(labeled.ravel())[1:]
-    best_id = int(np.argmax(sizes)) + 1
-    return labeled == best_id
+    sizes = np.bincount(labeled.ravel())
+    sizes[0] = 0
+    best = int(np.argmax(sizes))
+    ys, xs = np.nonzero(labeled == best)
+    return (int(round(float(ys.mean()))), int(round(float(xs.mean()))))
 
 
-def _fit_leace_from_moments(sum_x, sum_xx, sum_z, sum_xz, n, reg=1e-4):
-    """Closed-form rank-M LEACE linear erasure parameters ``(mu_x, W, U)`` from patch moments.
+def _patches_to_pixels(mask_2d, size, rings=0):
+    """Upsample a ``[rows, cols]`` bool patch mask (optionally dilated by ``rings``) to ``[H, W]`` bool."""
+    m = mask_2d
+    if rings > 0:
+        m = ndimage.binary_dilation(m, structure=np.ones((2 * rings + 1, 2 * rings + 1)))
+    t = torch.from_numpy(m.astype(np.float32))[None, None]
+    return F.interpolate(t, size=size, mode="nearest")[0, 0].bool()
 
-    Applying ``x - ((x - mu_x) @ W) @ U.T`` makes the erased representations strictly uncorrelated
-    with every linear predictor of ``Z`` (wiping out the flagged concept, all its correlated twins,
-    and residual SAE reconstruction error leakage simultaneously).
-    """
-    n = max(float(n), 1.0)
-    mu_x = (sum_x / n).double()           # [D]
-    mu_z = (sum_z / n).double()           # [M]
-    cov_xx = (sum_xx / n).double() - torch.outer(mu_x, mu_x)
-    cov_xx = cov_xx + reg * torch.eye(len(mu_x), dtype=torch.float64)
-    cov_xz = (sum_xz / n).double() - torch.outer(mu_x, mu_z)  # [D, M]
 
-    # W = cov_xx^{-1} cov_xz  [D, M];  U = cov_xz (cov_xz^T W)^{-1}  [D, M]
-    w = torch.linalg.solve(cov_xx, cov_xz)
-    gram = cov_xz.T @ w
-    gram = gram + 1e-6 * torch.eye(gram.shape[0], dtype=torch.float64)
-    u = torch.linalg.solve(gram.T, cov_xz.T).T
-    return mu_x.float(), w.float(), u.float()
+def _make_cutout(img_chw, mask_hw, feather_px=3):
+    """Extract a feathered pixel cutout ``(crop_fp16 [C, h, w], alpha_fp16 [h, w])`` from ``img_chw``."""
+    mask_np = mask_hw.numpy()
+    ys, xs = np.nonzero(mask_np)
+    if len(ys) == 0:
+        return None
+    _, h, w = img_chw.shape
+    pad = max(feather_px, 2)
+    y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+    x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+    crop_mask = mask_np[y0:y1, x0:x1].astype(np.float32)
+    alpha = ndimage.gaussian_filter(crop_mask, sigma=max(feather_px / 2.0, 0.75))
+    alpha = np.clip(alpha, 0.0, 1.0)
+    alpha[alpha < 0.02] = 0.0
+    if alpha.max() < 0.2:
+        return None
+    return (
+        img_chw[:, y0:y1, x0:x1].detach().half().cpu(),
+        torch.from_numpy(alpha).half().cpu(),
+    )
+
+
+def _paste_cutout(base_chw, cutout, center_yx, keep_mask_hw=None, jitter_px=12, rng=None):
+    """Alpha-blend a donor cutout onto ``base_chw`` near ``center_yx`` without overwriting ``keep_mask_hw``."""
+    out = base_chw.float().clone()
+    crop, alpha = cutout[0].float(), cutout[1].float()
+    _, h, w = out.shape
+    _, ch, cw = crop.shape
+    if ch > h or cw > w:
+        ch, cw = min(ch, h), min(cw, w)
+        crop, alpha = crop[:, :ch, :cw], alpha[:ch, :cw]
+    cy, cx = center_yx
+    dy = int(rng.integers(-jitter_px, jitter_px + 1)) if (rng is not None and jitter_px > 0) else 0
+    dx = int(rng.integers(-jitter_px, jitter_px + 1)) if (rng is not None and jitter_px > 0) else 0
+    y0 = int(np.clip(cy - ch // 2 + dy, 0, h - ch))
+    x0 = int(np.clip(cx - cw // 2 + dx, 0, w - cw))
+    eff_alpha = alpha
+    if keep_mask_hw is not None:
+        eff_alpha = eff_alpha * (~keep_mask_hw[y0:y0 + ch, x0:x0 + cw]).float()
+    a = eff_alpha[None]
+    out[:, y0:y0 + ch, x0:x0 + cw] = a * crop + (1.0 - a) * out[:, y0:y0 + ch, x0:x0 + cw]
+    return out
+
+
+@dataclass
+class CounterfactualBank:
+    """Cached pixel-space erased recipients and feathered object cutouts for fast GPU compositing."""
+
+    ref: torch.Tensor
+    remove_cids: tuple[int, ...]
+    remove_cluster: list[int]
+    donor_cids: tuple[int, ...]
+    keep_cids: tuple[int, ...]
+    recipients: list[dict]
+    donors: list[tuple[torch.Tensor, torch.Tensor]]
+    remove_cutouts: list[tuple[torch.Tensor, torch.Tensor]]
+    other_imgs: list[torch.Tensor]
+    image_size: tuple[int, int]
+
+    def sample_pos(self, n, rng, jitter_px=12):
+        """Build ``n`` positive counterfactual images ``[n, C, H, W]`` (CPU float32)."""
+        imgs = []
+        for _ in range(n):
+            rec = self.recipients[int(rng.integers(len(self.recipients)))]
+            base = rec["no_remove"]
+            if self.donors:
+                cutout = self.donors[int(rng.integers(len(self.donors)))]
+                img = _paste_cutout(base, cutout, rec["rem_center"], keep_mask_hw=rec["keep_mask"],
+                                    jitter_px=jitter_px, rng=rng)
+            else:
+                img = base.float().clone()
+            imgs.append(img)
+        return torch.stack(imgs)
+
+    def sample_neg(self, n, rng, jitter_px=12):
+        """Build ``n`` negative counterfactual images ``[n, C, H, W]`` (CPU float32).
+
+        Mixes erased required concepts (``no_keep``), unreplaced erasures (``no_remove`` when
+        donors exist), and anti-seam-shortcut pasted negatives (donor pasted onto ``no_keep`` or
+        non-target-class images, or spurious cutout pasted onto non-target-class images).
+        """
+        imgs = []
+        h, w = self.image_size
+        for i in range(n):
+            rec = self.recipients[int(rng.integers(len(self.recipients)))]
+            mode = i % 3
+            if self.donors:
+                if mode == 0 and rec["no_keep"] is not None:
+                    # Required keep concept gone, WITH donor paste -> kills pasting-seam shortcut
+                    cutout = self.donors[int(rng.integers(len(self.donors)))]
+                    center = rec["keep_center"] if rec["keep_center"] is not None else rec["rem_center"]
+                    img = _paste_cutout(rec["no_keep"], cutout, center, jitter_px=jitter_px, rng=rng)
+                elif mode == 1 and self.other_imgs:
+                    # Non-target-class image WITH donor paste -> kills "donor alone => class k"
+                    other = self.other_imgs[int(rng.integers(len(self.other_imgs)))]
+                    cutout = self.donors[int(rng.integers(len(self.donors)))]
+                    cy = int(rng.integers(h // 5, 4 * h // 5))
+                    cx = int(rng.integers(w // 5, 4 * w // 5))
+                    img = _paste_cutout(other, cutout, (cy, cx), jitter_px=jitter_px, rng=rng)
+                else:
+                    # Erase old concept with NO replacement (or erase keep concept)
+                    if rec["no_keep"] is not None and int(rng.integers(2)) == 0:
+                        img = rec["no_keep"].float().clone()
+                    else:
+                        img = rec["no_remove"].float().clone()
+            else:
+                # Pure deletion mode: erase keep concept, or paste spurious cutout onto other class
+                if mode == 0 and self.remove_cutouts and self.other_imgs:
+                    other = self.other_imgs[int(rng.integers(len(self.other_imgs)))]
+                    cutout = self.remove_cutouts[int(rng.integers(len(self.remove_cutouts)))]
+                    cy = int(rng.integers(h // 5, 4 * h // 5))
+                    cx = int(rng.integers(w // 5, 4 * w // 5))
+                    img = _paste_cutout(other, cutout, (cy, cx), jitter_px=jitter_px, rng=rng)
+                elif rec["no_keep"] is not None:
+                    img = rec["no_keep"].float().clone()
+                else:
+                    img = rec["no_remove"].float().clone()
+            imgs.append(img)
+        return torch.stack(imgs)
 
 
 @torch.no_grad()
-def _build_cache(model, sae, loader, layer, edit, device, train_enc=None, rings=1,
-                 donor_thresh_ratio=0.35, old_thresh_ratio=0.30, max_donors=256):
-    """Single no-grad pass over ``loader`` to collect dataset means, thresholds, donor bank
-    (for `ReplaceEdit`), and LEACE erasure moments (for `DeleteEdit`)."""
+def build_counterfactual_bank(model, sae, data, layer, edit, device=None, train_enc=None,
+                              n_cf=512, max_donors=128, n_other=256, batch_size=32,
+                              erase_rings=1, impute_max_size=128, seed=0):
+    """Precompute pixel-space erased recipients and feathered donor cutouts for ``edit``.
+
+    Uses `regions.partition_regions` (domain-agnostic Feature-SLIC + semantic RAG merge) to expand
+    partial or single-side SAE concepts into full object masks, and `removal.impute` (downsampled
+    harmonic ROAD inpainting) in parallel threads to erase target regions cleanly.
+    """
+    t0 = time.perf_counter()
+    device = torch.device(next(model.parameters()).device if device is None else device)
     model.eval()
-    sae.eval()
-    n_latents = sae.cfg.n_latents
+    sae.to(device).eval()
 
-    # Compute per-concept 99th percentile reference on train (reuse train_enc if provided)
-    if train_enc is not None and layer in train_enc.get("strength", {}):
-        s_mat = train_enc["strength"][layer].float()
-        ref = s_mat.where(s_mat > 0, torch.nan).nanquantile(0.99, dim=0).nan_to_num(torch.inf)
+    if train_enc is None or layer not in train_enc.get("strength", {}):
+        from concepts import encode
+        train_enc = encode(model, {layer: sae}, data.loader("train"), device, attribution=False)
+
+    s_mat = train_enc["strength"][layer].float()
+    labels_all = train_enc["labels"]
+    ref = s_mat.where(s_mat > 0, torch.nan).nanquantile(0.99, dim=0).nan_to_num(torch.inf)
+    ref_np = ref.cpu().numpy()
+
+    remove_cids, donor_cids, keep_cids = edit.resolve_roles(s_mat, ref, labels_all)
+    remove_cluster = sorted({
+        c for rcid in remove_cids
+        for c, _ in find_concept_cluster(train_enc, layer, rcid, min_corr=0.6, top=8)
+    }) or list(remove_cids)
+
+    print(f"Rule: {edit.format(layer)}")
+    print(f"  roles: remove={list(remove_cids)} (cluster={remove_cluster}), "
+          f"donors={list(donor_cids)}, keep={list(keep_cids)}")
+
+    rng = np.random.default_rng(seed)
+    k = edit.class_id
+
+    # 1. Sample class-k recipient indices (where remove concepts are active if any)
+    k_idx = (labels_all == k).nonzero().flatten().numpy()
+    if remove_cids:
+        rem_on = (s_mat[:, list(remove_cids)] >= edit.threshold * ref[list(remove_cids)]).any(dim=1).numpy()
+        cand_k = k_idx[rem_on[k_idx]]
+        if len(cand_k) >= 32:
+            k_idx = cand_k
+    rng.shuffle(k_idx)
+    rec_pool_idx = k_idx[:min(len(k_idx), int(n_cf * 1.4))].tolist()
+
+    # 2. Sample donor candidate indices (images with remove OFF and each donor concept ON)
+    per_cap = max(8, (max_donors + max(len(donor_cids), 1) - 1) // max(len(donor_cids), 1))
+    donor_scan_by_c = {}
+    if remove_cids:
+        rem_off = (s_mat[:, list(remove_cids)] < 0.25 * ref[list(remove_cids)]).all(dim=1).numpy()
     else:
-        max_chunks = []
-        for batch in loader:
-            feats = model.run_with_features(batch["image"].to(device), layers=[layer]).features[layer]
-            tokens, _ = model.spatial_tokens(feats)
-            z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(tokens), tokens.shape[1], -1)
-            max_chunks.append(z.amax(1).cpu())
-        s_mat = torch.cat(max_chunks)
-        ref = s_mat.where(s_mat > 0, torch.nan).nanquantile(0.99, dim=0).nan_to_num(torch.inf)
+        rem_off = np.ones(len(s_mat), dtype=bool)
+    for dc in donor_cids:
+        strong = (s_mat[:, dc] >= 0.45 * ref[dc]).numpy() & rem_off
+        cands = np.nonzero(strong)[0]
+        if len(cands) < per_cap:
+            cands = np.nonzero((s_mat[:, dc] >= 0.25 * ref[dc]).numpy() & rem_off)[0]
+        rng.shuffle(cands)
+        donor_scan_by_c[dc] = cands[:min(len(cands), per_cap * 3)].tolist()
 
-    bad_cluster = []
-    if isinstance(edit, DeleteEdit):
-        if train_enc is not None and layer in train_enc.get("strength", {}):
-            bad_cluster = [c for c, _ in find_concept_cluster(train_enc, layer, edit.bad_concept, min_corr=0.6, top=8)]
-        else:
-            bad_cluster = [edit.bad_concept]
+    # 3. Extract balanced donor cutouts
+    donors_by_c = {dc: [] for dc in donor_cids}
+    n_latents = sae.cfg.n_latents
+    image_size = None
 
-    patch_sum = prefix_sum = None
-    count = 0
-    grid = None
-    donors = []
+    for dc in donor_cids:
+        scan = donor_scan_by_c[dc]
+        for start in range(0, len(scan), batch_size):
+            if len(donors_by_c[dc]) >= per_cap:
+                break
+            idx_chunk = scan[start:start + batch_size]
+            x_cpu = data.images("train", idx_chunk)
+            image_size = (x_cpu.shape[2], x_cpu.shape[3])
+            x = x_cpu.to(device)
+            act = model.run_with_features(x, layers=[layer]).features[layer]
+            tokens, grid = model.spatial_tokens(act)
+            rows, cols = grid
+            reg_batch, _ = partition_regions(tokens, grid, patch_attr=None, max_regions=32)
+            centered = tokens.float() - tokens.float().mean(dim=1, keepdim=True)
+            normed = F.normalize(centered, dim=-1).view(len(x), rows, cols, -1).cpu().numpy()
+            z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x), tokens.shape[1], n_latents).cpu().numpy()
 
-    # LEACE moment accumulators (only for DeleteEdit)
-    sum_x = sum_xx = sum_z = sum_xz = None
-    n_patches = 0
+            for b in range(len(x)):
+                if len(donors_by_c[dc]) >= per_cap:
+                    break
+                rmap = reg_batch[b].view(rows, cols).numpy()
+                pmask = _select_object_patches(
+                    rmap, normed[b], z[b], donor_cids, ref_np,
+                    thresh_ratio=0.35, max_area_frac=0.25, single_object=True,
+                )
+                if pmask is None:
+                    continue
+                area_frac = float(pmask.sum()) / (rows * cols)
+                if area_frac < 0.008 or area_frac > 0.28:
+                    continue
+                mask_hw = _patches_to_pixels(pmask, image_size, rings=0)
+                cutout = _make_cutout(x_cpu[b], mask_hw, feather_px=3)
+                if cutout is not None:
+                    donors_by_c[dc].append(cutout)
 
-    old_thresh = float(old_thresh_ratio * ref[edit.old_concept]) if isinstance(edit, ReplaceEdit) else 0.0
-    new_cids = edit.new_concepts if isinstance(edit, ReplaceEdit) else ()
-    per_cap = max(8, (max_donors + max(len(new_cids), 1) - 1) // max(len(new_cids), 1))
-    donors_by_c = {c: [] for c in new_cids}
-    fallback_by_c = {c: [] for c in new_cids}
-    donor_thresh = {c: float(donor_thresh_ratio * ref[c]) for c in new_cids}
-    donor_fallback_thresh = {c: float(0.15 * ref[c]) for c in new_cids}
-    bad_thresh = (0.30 * ref[bad_cluster]).to(device) if bad_cluster else None
+    donors = [c for dc in donor_cids for c in donors_by_c[dc]][:max_donors]
+    if donor_cids and not donors:
+        raise ValueError(f"no clean pixel donor cutouts found for concepts {donor_cids}")
 
-    for batch in loader:
-        x = batch["image"].to(device)
+    # 4. Extract recipient masks (+ remove cutouts if pure deletion) and run harmonic inpainting in parallel
+    pending = []
+    remove_cutouts = []
+    for start in range(0, len(rec_pool_idx), batch_size):
+        if len(pending) >= n_cf:
+            break
+        idx_chunk = rec_pool_idx[start:start + batch_size]
+        x_cpu = data.images("train", idx_chunk)
+        image_size = (x_cpu.shape[2], x_cpu.shape[3])
+        x = x_cpu.to(device)
         act = model.run_with_features(x, layers=[layer]).features[layer]
         tokens, grid = model.spatial_tokens(act)
         rows, cols = grid
-        n_prefix = act.shape[1] - tokens.shape[1] if act.dim() == 3 else 0
+        reg_batch, _ = partition_regions(tokens, grid, patch_attr=None, max_regions=32)
+        centered = tokens.float() - tokens.float().mean(dim=1, keepdim=True)
+        normed = F.normalize(centered, dim=-1).view(len(x), rows, cols, -1).cpu().numpy()
+        z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x), tokens.shape[1], n_latents).cpu().numpy()
 
-        ps = tokens.double().sum(0).cpu()
-        patch_sum = ps if patch_sum is None else patch_sum + ps
-        if n_prefix > 0:
-            prs = act[:, :n_prefix].double().sum(0).cpu()
-            prefix_sum = prs if prefix_sum is None else prefix_sum + prs
-        count += len(x)
+        for b in range(len(x)):
+            if len(pending) >= n_cf:
+                break
+            rmap = reg_batch[b].view(rows, cols).numpy()
+            keep_p = _select_object_patches(
+                rmap, normed[b], z[b], keep_cids, ref_np,
+                thresh_ratio=0.35, max_area_frac=0.35,
+            ) if keep_cids else None
+            rem_p = _select_object_patches(
+                rmap, normed[b], z[b], remove_cluster, ref_np,
+                thresh_ratio=0.35, exclude_2d=keep_p, max_area_frac=0.35,
+            ) if remove_cluster else None
+            if rem_p is None:
+                continue
 
-        z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x), tokens.shape[1], n_latents)
+            rem_mask_px = _patches_to_pixels(rem_p, image_size, rings=erase_rings)
+            keep_mask_px = _patches_to_pixels(keep_p, image_size, rings=0) if keep_p is not None else None
+            if keep_mask_px is not None:
+                rem_mask_px = rem_mask_px & ~keep_mask_px
+            if not rem_mask_px.any() or rem_mask_px.all():
+                continue
 
-        if isinstance(edit, ReplaceEdit) and any(len(v) < per_cap for v in donors_by_c.values()):
-            img_old = z[:, :, edit.old_concept].amax(dim=1)
-            for b in range(len(x)):
-                if img_old[b].item() >= old_thresh:
-                    continue
-                for nc in new_cids:
-                    if len(donors_by_c[nc]) >= per_cap:
-                        continue
-                    peak = z[b, :, nc].amax().item()
-                    is_strong = peak >= donor_thresh[nc]
-                    is_fallback = (not is_strong) and (peak >= donor_fallback_thresh[nc])
-                    if not is_strong and not is_fallback:
-                        continue
-                    thr = donor_thresh[nc] if is_strong else donor_fallback_thresh[nc]
-                    raw_mask = (z[b, :, nc] >= thr).view(rows, cols).cpu().numpy()
-                    comp = _largest_component(raw_mask)
-                    if comp is None:
-                        continue
-                    if rings:
-                        comp = ndimage.binary_dilation(comp, structure=np.ones((2 * rings + 1, 2 * rings + 1)))
-                    ys, xs = np.nonzero(comp)
-                    cy, cx = int(round(ys.mean())), int(round(xs.mean()))
-                    flat_idx = torch.from_numpy(ys * cols + xs).to(tokens.device)
-                    entry = (
-                        torch.from_numpy(ys - cy).long(),
-                        torch.from_numpy(xs - cx).long(),
-                        tokens[b, flat_idx].detach().half().cpu(),
-                    )
-                    if is_strong:
-                        donors_by_c[nc].append(entry)
-                    elif len(fallback_by_c[nc]) < per_cap:
-                        fallback_by_c[nc].append(entry)
+            keep_erase_px = _patches_to_pixels(keep_p, image_size, rings=erase_rings) if keep_p is not None else None
+            if keep_erase_px is not None and (not keep_erase_px.any() or keep_erase_px.all()):
+                keep_erase_px = None
 
-        if isinstance(edit, DeleteEdit) and edit.erase_mode in ("leace", "both"):
-            x_flat = tokens.float().reshape(-1, tokens.shape[-1]).double()
-            z_bad = (z[:, :, bad_cluster].reshape(-1, len(bad_cluster)) >= bad_thresh[None, :]).double()
-            sx = x_flat.sum(0).cpu()
-            sxx = (x_flat.T @ x_flat).cpu()
-            sz = z_bad.sum(0).cpu()
-            sxz = (x_flat.T @ z_bad).cpu()
-            sum_x = sx if sum_x is None else sum_x + sx
-            sum_xx = sxx if sum_xx is None else sum_xx + sxx
-            sum_z = sz if sum_z is None else sum_z + sz
-            sum_xz = sxz if sum_xz is None else sum_xz + sxz
-            n_patches += len(x_flat)
+            if not donor_cids and len(remove_cutouts) < max_donors:
+                rem_single = _select_object_patches(
+                    rmap, normed[b], z[b], remove_cluster, ref_np,
+                    thresh_ratio=0.35, exclude_2d=keep_p, max_area_frac=0.30, single_object=True,
+                )
+                if rem_single is not None:
+                    cut = _make_cutout(x_cpu[b], _patches_to_pixels(rem_single, image_size, rings=0), feather_px=3)
+                    if cut is not None:
+                        remove_cutouts.append(cut)
 
-    if isinstance(edit, ReplaceEdit):
-        for nc in new_cids:
-            pool = donors_by_c[nc]
-            if len(pool) < min(16, per_cap) and fallback_by_c[nc]:
-                pool = (pool + fallback_by_c[nc])[:per_cap]
-            donors.extend(pool)
-        donors = donors[:max_donors]
-        if not donors:
-            raise ValueError(f"no donor images found with concepts {edit.new_concepts} on and {edit.old_concept} off")
+            rem_center = _largest_center_px(rem_mask_px)
+            if rem_center is None:
+                continue
+            keep_center = _largest_center_px(keep_mask_px) if (keep_mask_px is not None and keep_mask_px.any()) else None
 
-    leace = None
-    if isinstance(edit, DeleteEdit) and edit.erase_mode in ("leace", "both") and n_patches > 0:
-        leace = _fit_leace_from_moments(sum_x, sum_xx, sum_z, sum_xz, n_patches)
+            pending.append((len(pending), x_cpu[b], rem_mask_px, keep_mask_px, keep_erase_px, rem_center, keep_center))
 
-    return {
-        "grid": grid,
-        "ref": ref,
-        "patch_mean": (patch_sum / max(count, 1)).unsqueeze(0).float(),
-        "prefix_mean": (prefix_sum / max(count, 1)).unsqueeze(0).float() if prefix_sum is not None else None,
-        "donors": donors,
-        "bad_cluster": bad_cluster,
-        "leace": leace,
-    }
+    if not pending:
+        raise ValueError(f"no class-{k} recipient images found with removable concepts {remove_cluster}")
 
+    def _inpaint_one(item):
+        item_i, img_chw, rem_mask_px, keep_mask_px, keep_erase_px, rem_center, keep_center = item
+        gen = torch.Generator().manual_seed(seed + item_i)
+        no_rem = impute(img_chw, rem_mask_px, noise=0.01, generator=gen, max_size=impute_max_size).half()
+        no_keep = (
+            impute(img_chw, keep_erase_px, noise=0.01, generator=gen, max_size=impute_max_size).half()
+            if keep_erase_px is not None else None
+        )
+        return {
+            "orig": img_chw.half(),
+            "no_remove": no_rem,
+            "no_keep": no_keep,
+            "keep_mask": keep_mask_px,
+            "rem_center": rem_center,
+            "keep_center": keep_center,
+        }
 
-def _bg_token_per_image(tokens, excluded_mask, patch_mean):
-    """Per-image background/unmasked mean token ``[B, 1, D]`` (falls back to dataset ``patch_mean``)."""
-    keep = (~excluded_mask).float()  # [B, R]
-    counts = keep.sum(dim=1, keepdim=True)  # [B, 1]
-    mean_unmasked = (tokens * keep[:, :, None]).sum(dim=1, keepdim=True) / counts.clamp(min=1.0).unsqueeze(-1)
-    fallback = patch_mean.to(device=tokens.device, dtype=tokens.dtype).mean(dim=1, keepdim=True).expand_as(mean_unmasked)
-    return torch.where(counts.unsqueeze(-1) > 0, mean_unmasked, fallback)
+    workers = min(8, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        recipients = list(pool.map(_inpaint_one, pending))
+
+    # 5. Cache non-target-class images for anti-shortcut pasting negatives
+    other_idx = (labels_all != k).nonzero().flatten().numpy()
+    rng.shuffle(other_idx)
+    other_pick = other_idx[:min(len(other_idx), n_other)].tolist()
+    other_imgs = [img.half() for img in data.images("train", other_pick)] if other_pick else []
+
+    elapsed = time.perf_counter() - t0
+    donor_counts = ", ".join(f"c{dc}:{len(donors_by_c[dc])}" for dc in donor_cids) or f"remove_cutouts:{len(remove_cutouts)}"
+    print(f"CounterfactualBank ready in {elapsed:.1f}s: {len(recipients)} recipients, "
+          f"cutouts=[{donor_counts}], {len(other_imgs)} other-class anchors")
+
+    return CounterfactualBank(
+        ref=ref.cpu(),
+        remove_cids=remove_cids,
+        remove_cluster=remove_cluster,
+        donor_cids=donor_cids,
+        keep_cids=keep_cids,
+        recipients=recipients,
+        donors=donors,
+        remove_cutouts=remove_cutouts,
+        other_imgs=other_imgs,
+        image_size=image_size,
+    )
 
 
-def align_classifier(model, sae, data, layer, edit, device=None, train_enc=None, epochs=6, batch_size=32,
-                     lr=3e-4, weight_decay=1e-2, anchor_coef=1.0, pos_coef=1.0, neg_coef=0.5,
-                     kl_other_coef=0.5, prefix_drop_anchor=0.25, rings=1, mask_ratio=0.30,
-                     precision="bf16", seed=0, out_dir=None, classifier_cfg=None):
-    """Phase 3: align a frozen-upstream black-box classifier to a human rule edit (`ReplaceEdit` or
-    `DeleteEdit`), defeating duplicate concepts and Hydra self-repair.
+@torch.no_grad()
+def preview_counterfactuals(bank, model, sae, data, layer, edit, n=4, seed=0):
+    """Plot ``n`` examples of ``[Original | Pos CF | Neg (erased) | Neg (paste)]`` with live rule scores."""
+    device = next(model.parameters()).device
+    model.eval()
+    sae.to(device).eval()
+    rng = np.random.default_rng(seed)
+    ref = bank.ref.to(device)
+    n = min(n, len(bank.recipients))
 
-    - Freezes all layers up to and including ``layer`` so the SAE at ``layer`` stays 100% drift-free.
-    - Applies the edit via **on-manifold donor-region patch transplant** (`ReplaceEdit`) or
-      **LEACE subspace erasure + correlated-cluster clearing** (`DeleteEdit`).
-    - Applies **prefix-token mean-ablation** across counterfactuals and a fraction of clean anchor
-      images so downstream attention cannot cheat through stale CLS/register tokens.
-    - Applies **negative counterfactuals** ablating kept required concepts (pushing ``P(class_k)`` down)
-      to prevent shortcut whack-a-mole, plus clean cross-entropy and KL anchoring on untouched classes.
+    rows_imgs = []
+    for i in range(n):
+        rec = bank.recipients[i]
+        orig_img = rec["orig"].float()
+        if bank.donors:
+            cut = bank.donors[int(rng.integers(len(bank.donors)))]
+            pos_img = _paste_cutout(rec["no_remove"], cut, rec["rem_center"], keep_mask_hw=rec["keep_mask"],
+                                    jitter_px=8, rng=rng)
+            neg_e = rec["no_remove"].float()
+            if rec["no_keep"] is not None:
+                cut2 = bank.donors[int(rng.integers(len(bank.donors)))]
+                ctr = rec["keep_center"] if rec["keep_center"] is not None else rec["rem_center"]
+                neg_p = _paste_cutout(rec["no_keep"], cut2, ctr, jitter_px=8, rng=rng)
+            else:
+                neg_p = neg_e
+        else:
+            pos_img = rec["no_remove"].float()
+            neg_e = rec["no_keep"].float() if rec["no_keep"] is not None else orig_img
+            if bank.remove_cutouts and bank.other_imgs:
+                h, w = bank.image_size
+                other = bank.other_imgs[i % len(bank.other_imgs)]
+                cut = bank.remove_cutouts[i % len(bank.remove_cutouts)]
+                neg_p = _paste_cutout(other, cut, (h // 2, w // 2), jitter_px=24, rng=rng)
+            else:
+                neg_p = neg_e
+        rows_imgs.extend([orig_img, pos_img, neg_e, neg_p])
+
+    batch = torch.stack(rows_imgs).to(device)
+    out = model.run_with_features(batch, layers=[layer])
+    logits = out.logits
+    probs = F.softmax(logits.float(), dim=-1)[:, edit.class_id].cpu()
+    tokens, _ = model.spatial_tokens(out.features[layer])
+    z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(batch), tokens.shape[1], -1)
+    s = z.amax(dim=1)
+    r_vals = edit.evaluate(s, ref).cpu()
+    rem_vals = edit.remove_prob(s, ref).cpu()
+
+    vis = denormalize(batch, data.mean, data.std).permute(0, 2, 3, 1).numpy()
+    cols = ["Original", "Pos CF", "Neg (erased)", "Neg (paste)"]
+    fig, axes = plt.subplots(n, 4, figsize=(13, 3.2 * n), squeeze=False)
+    for idx in range(len(batch)):
+        r_i, c_i = divmod(idx, 4)
+        ax = axes[r_i, c_i]
+        ax.imshow(vis[idx])
+        ax.set_title(
+            f"{cols[c_i]}\nr={r_vals[idx]:.2f}  rem={rem_vals[idx]:.2f}  P{edit.class_id}={probs[idx]:.2f}",
+            fontsize=9,
+        )
+        ax.axis("off")
+    fig.tight_layout()
+    return fig
+
+
+def align_classifier(model, sae, data, layer, edit, bank=None, device=None, train_enc=None,
+                     epochs=6, batch_size=32, cf_batch=8, lr=3e-4, weight_decay=1e-4,
+                     anchor_coef=1.0, pos_coef=2.0, neg_coef=1.5, kl_other_coef=0.5,
+                     jitter_px=12, precision="bf16", seed=0, out_dir=None, classifier_cfg=None):
+    """Align only the layers downstream of ``layer`` to ``edit`` via semantic rule loss on pixel-space counterfactuals.
+
+    Because counterfactuals are composited in **pixel space** using unsupervised object regions and
+    passed through the full model from block 0 (with ``blocks.0..layer`` frozen), upstream attention
+    cannot leak removed confounders or trigger correlated-twin Hydra shortcuts, and the SAE at
+    ``layer`` remains 100% drift-free for closed-loop Phase 1 re-verification.
 
     Args:
-        model (toolbox.torch.VisionModel): Original trained classifier (not mutated; returns a copy).
-        sae (toolbox.torch.SparseAutoencoder): Trained SAE at ``layer``.
-        data (data.Data): Dataset splits and loaders.
-        layer (str): Layer where the SAE sits and counterfactuals are injected.
-        edit (ReplaceEdit | DeleteEdit): Human rule correction specification.
-        device (torch.device, optional): Device to train on.
-        train_enc (dict, optional): Precomputed `concepts.encode` on ``train`` (speeds up cache setup).
+        model (toolbox.torch.VisionModel): Original trained classifier (kept unchanged).
+        sae (toolbox.torch.SparseAutoencoder): Frozen SAE at ``layer``.
+        data (data.Data): Dataset wrapper.
+        layer (str): Layer whose SAE concepts define ``edit``; everything up to ``layer`` is frozen.
+        edit (RuleEdit): Edited logic rule specifying the desired class-``class_id`` decision.
+        bank (CounterfactualBank, optional): Precomputed bank from `build_counterfactual_bank`.
+        device (torch.device | str, optional): Training device.
+        train_enc (dict, optional): Precomputed `concepts.encode` output on ``train``.
         epochs (int): Alignment epochs over the training split.
-        batch_size (int): Images per step.
-        lr (float): AdamW learning rate for downstream layers.
+        batch_size (int): Clean anchor mini-batch size.
+        cf_batch (int): Counterfactual batch size per polarity (``cf_batch`` positive + ``cf_batch`` negative).
+        lr (float): AdamW learning rate for downstream parameters.
         weight_decay (float): AdamW weight decay.
-        anchor_coef, pos_coef, neg_coef, kl_other_coef: Loss term weights.
-        prefix_drop_anchor (float): Probability of mean-ablating prefix tokens on clean anchor batches.
-        rings (int): Patch dilation rings around concept masks when clearing/transplanting.
-        mask_ratio (float): Share of 99th-percentile reference strength defining a concept's patch mask.
-        precision (str): Autocast precision (``"bf16"``, ``"fp16"``, or ``"fp32"``).
-        seed (int): Random seed.
-        out_dir (str | Path, optional): If given, saves ``classifier.safetensors`` (and ``config.yaml``
-            if ``classifier_cfg`` is passed).
-        classifier_cfg (config.ClassifierConfig, optional): Saved alongside weights when ``out_dir`` is set.
+        anchor_coef (float): Weight on clean training cross-entropy.
+        pos_coef (float): Weight on semantic rule loss for verified positive counterfactuals.
+        neg_coef (float): Weight on semantic rule loss for verified negative counterfactuals.
+        kl_other_coef (float): Weight on KL distillation to ``orig`` on non-target classes.
+        jitter_px (int): Random pixel shift jitter when pasting cutouts.
+        precision (str): Autocast precision (``"bf16"``, ``"fp16"``, ``"fp32"``).
+        seed (int): RNG seed.
+        out_dir (str | Path, optional): Directory to save ``classifier.safetensors`` (+ ``config.yaml``).
+        classifier_cfg (ClassifierConfig, optional): Saved alongside checkpoint when ``out_dir`` is set.
 
     Returns:
         tuple: ``(aligned_model, history)`` where ``aligned_model`` is in eval mode with frozen params.
@@ -337,29 +741,15 @@ def align_classifier(model, sae, data, layer, edit, device=None, train_enc=None,
     aligned = copy.deepcopy(orig).to(device)
     sae = sae.to(device).eval().requires_grad_(False)
 
-    eval_loader = data.loader("train")
-    sample_x = next(iter(eval_loader))["image"].to(device)
+    if bank is None:
+        bank = build_counterfactual_bank(orig, sae, data, layer, edit, device=device,
+                                         train_enc=train_enc, seed=seed)
+
+    sample_x = bank.recipients[0]["orig"].float().unsqueeze(0).to(device)
     n_train_p, n_total_p = freeze_upstream(aligned, layer, sample_x)
     print(f"Aligning downstream of {layer}: {n_train_p:,} / {n_total_p:,} parameters trainable")
 
-    cache = _build_cache(orig, sae, eval_loader, layer, edit, device, train_enc=train_enc, rings=rings,
-                         old_thresh_ratio=mask_ratio)
-    grid = cache["grid"]
-    rows, cols = grid
-    ref = cache["ref"].to(device)
-    patch_mean = cache["patch_mean"].to(device)
-    prefix_mean = cache["prefix_mean"].to(device) if cache["prefix_mean"] is not None else None
-    donors = cache["donors"]
-    bad_cluster = cache["bad_cluster"]
-    leace = tuple(t.to(device) for t in cache["leace"]) if cache["leace"] is not None else None
-    if isinstance(edit, ReplaceEdit):
-        targets = ", ".join(f"c{c}" for c in edit.new_concepts)
-        print(f"ReplaceEdit class {edit.class_id}: c{edit.old_concept} -> [{targets}] "
-              f"(keep={list(edit.keep_concepts)}, {len(donors)} donors)")
-    else:
-        print(f"DeleteEdit class {edit.class_id}: c{edit.bad_concept} "
-              f"(cluster={bad_cluster}, keep={list(edit.keep_concepts)}, mode={edit.erase_mode})")
-
+    ref = bank.ref.to(device)
     drop_last = len(data.train) >= batch_size
     train_loader = replace(data, batch_size=batch_size).loader(
         "train", augment=False, shuffle=True, drop_last=drop_last, seed=seed
@@ -378,53 +768,37 @@ def align_classifier(model, sae, data, layer, edit, device=None, train_enc=None,
 
     rng = np.random.default_rng(seed)
     k = edit.class_id
-    keep_list = list(edit.keep_concepts)
-    neg_pool = keep_list + ([edit.old_concept] if isinstance(edit, ReplaceEdit) else [])
-
-    def concept_masks(z, cids):
-        if not cids:
-            return torch.zeros(len(z), z.shape[1], dtype=torch.bool, device=z.device)
-        m = torch.zeros(len(z), z.shape[1], dtype=torch.bool, device=z.device)
-        for cid in cids:
-            m |= z[:, :, cid] >= mask_ratio * ref[cid]
-        return _dilate_mask(m, grid, rings=rings)
-
     history = []
     bar = tqdm(total=len(train_loader))
+
     for epoch in range(epochs):
-        aligned.eval()  # keep BatchNorm/Dropout frozen; downstream params still have requires_grad=True
+        aligned.eval()  # keep norm/dropout eval; downstream weights stay trainable
         bar.reset()
         bar.set_description(f"align {epoch + 1}/{epochs}")
         tot_a = tot_p = tot_n = 0.0
-        pos_hits = pos_seen = neg_supp = neg_seen = 0
+        pos_valid_cnt = pos_hits = pos_total = 0
+        neg_valid_cnt = neg_supp = neg_total = 0
 
         for batch in train_loader:
             images = batch["image"].to(device)
             labels = batch["label"].to(device)
-            is_k = labels == k
-            other_mask = ~is_k
+            other_mask = labels != k
 
             with torch.no_grad(), autocast(device, precision):
                 orig_logits = orig(images)
 
-            # 1. Clean anchor pass (randomly drop prefix on a fraction across ALL classes)
-            def anchor_hook(activation):
-                if prefix_mean is None or prefix_drop_anchor <= 0 or activation.dim() != 3:
-                    return activation
-                tokens, _ = aligned.spatial_tokens(activation)
-                n_prefix = activation.shape[1] - tokens.shape[1]
-                if n_prefix == 0:
-                    return activation
-                drop = torch.rand(len(activation), device=activation.device) < prefix_drop_anchor
-                if not drop.any():
-                    return activation
-                pre = activation[:, :n_prefix].clone()
-                pre[drop] = prefix_mean.to(pre.dtype).expand(int(drop.sum()), -1, -1)
-                return torch.cat([pre, tokens], dim=1)
+            x_pos = bank.sample_pos(cf_batch, rng, jitter_px=jitter_px)
+            x_neg = bank.sample_neg(cf_batch, rng, jitter_px=jitter_px)
+            x_cf = torch.cat([x_pos, x_neg], dim=0).to(device)
+
+            captured = {}
+
+            def capture_hook(activation):
+                captured["act"] = activation.detach()
+                return activation
 
             with autocast(device, precision):
-                with aligned.intervene({layer: anchor_hook}):
-                    anchor_logits = aligned(images)
+                anchor_logits = aligned(images)
                 loss_anchor = F.cross_entropy(anchor_logits, labels)
                 if kl_other_coef > 0 and other_mask.any():
                     loss_kl_other = F.kl_div(
@@ -435,114 +809,77 @@ def align_classifier(model, sae, data, layer, edit, device=None, train_enc=None,
                 else:
                     loss_kl_other = anchor_logits.new_zeros((), dtype=torch.float32)
 
-                # 2. Positive & negative counterfactuals on class-k images in this batch
-                loss_pos = anchor_logits.new_zeros((), dtype=torch.float32)
-                loss_neg = anchor_logits.new_zeros((), dtype=torch.float32)
+                with aligned.intervene({layer: capture_hook}):
+                    cf_logits = aligned(x_cf)
 
-                if is_k.any():
-                    x_k = images[is_k]
-                    bk = len(x_k)
+                with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+                    tokens, _ = aligned.spatial_tokens(captured["act"])
+                    z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x_cf), tokens.shape[1], -1)
+                    s_cf = z.amax(dim=1)
+                    r_cf = edit.evaluate(s_cf, ref)
+                    rem_cf = edit.remove_prob(s_cf, ref)
 
-                    # Positive counterfactual hook
-                    def pos_hook(activation):
-                        tokens, _ = aligned.spatial_tokens(activation)
-                        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
-                            z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(bk, tokens.shape[1], -1)
-                        edited = tokens.clone()
-                        keep_m = concept_masks(z, keep_list)
+                m = cf_batch
+                r_pos, rem_pos = r_cf[:m], rem_cf[:m]
+                r_neg = r_cf[m:]
+                pos_valid = (r_pos > 0.5) & (rem_pos < 0.5)
+                neg_valid = r_neg < 0.5
 
-                        if isinstance(edit, ReplaceEdit):
-                            old_m = concept_masks(z, [edit.old_concept]) & ~keep_m
-                            bg = _bg_token_per_image(tokens, old_m | keep_m, patch_mean)
-                            edited = torch.where(old_m[:, :, None], bg, edited)
-                            for b in range(bk):
-                                if not old_m[b].any():
-                                    continue
-                                ys_old, xs_old = old_m[b].view(rows, cols).nonzero(as_tuple=True)
-                                cy = int(round(ys_old.float().mean().item()))
-                                cx = int(round(xs_old.float().mean().item()))
-                                rel_y, rel_x, d_tok = donors[int(rng.integers(len(donors)))]
-                                ty = (cy + rel_y).clamp(0, rows - 1)
-                                tx = (cx + rel_x).clamp(0, cols - 1)
-                                target_idx = (ty * cols + tx).to(edited.device)
-                                safe = ~keep_m[b, target_idx]
-                                if safe.any():
-                                    edited[b, target_idx[safe]] = d_tok[safe.cpu()].to(edited.device, edited.dtype)
-                        else:
-                            if leace is not None:
-                                mu_x, w_l, u_l = leace
-                                xf = edited.float()
-                                xf = xf - (((xf - mu_x) @ w_l) @ u_l.T)
-                                edited = xf.to(edited.dtype)
-                            if edit.erase_mode in ("region", "both"):
-                                bad_m = concept_masks(z, bad_cluster) & ~keep_m
-                                bg = _bg_token_per_image(edited, bad_m | keep_m, patch_mean)
-                                edited = torch.where(bad_m[:, :, None], bg, edited)
-
-                        return _replace_with_prefix(aligned, activation, edited, prefix=prefix_mean)
-
-                    with aligned.intervene({layer: pos_hook}):
-                        pos_logits = aligned(x_k)
-                    loss_pos = F.cross_entropy(pos_logits, torch.full((bk,), k, dtype=torch.long, device=device))
-                    pos_hits += (pos_logits.argmax(-1) == k).sum().item()
-                    pos_seen += bk
-
-                    # Negative counterfactual hook (ablate one required concept -> suppress class k)
-                    if neg_coef > 0 and neg_pool:
-                        chosen_neg = [neg_pool[int(rng.integers(len(neg_pool)))] for _ in range(bk)]
-
-                        def neg_hook(activation):
-                            tokens, _ = aligned.spatial_tokens(activation)
-                            with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
-                                z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(bk, tokens.shape[1], -1)
-                            ablate_m = torch.zeros(bk, tokens.shape[1], dtype=torch.bool, device=tokens.device)
-                            for b, cid in enumerate(chosen_neg):
-                                ablate_m[b] = z[b, :, cid] >= mask_ratio * ref[cid]
-                            ablate_m = _dilate_mask(ablate_m, grid, rings=rings)
-                            bg = _bg_token_per_image(tokens, ablate_m, patch_mean)
-                            edited = torch.where(ablate_m[:, :, None], bg, tokens)
-                            return _replace_with_prefix(aligned, activation, edited, prefix=prefix_mean)
-
-                        with aligned.intervene({layer: neg_hook}):
-                            neg_logits = aligned(x_k).float()
-                        other_l = torch.cat([neg_logits[:, :k], neg_logits[:, k + 1:]], dim=-1)
-                        loss_neg = F.softplus(neg_logits[:, k] - torch.logsumexp(other_l, dim=-1)).mean()
-                        neg_supp += (neg_logits.argmax(-1) != k).sum().item()
-                        neg_seen += bk
+                loss_pos = semantic_rule_loss(cf_logits[:m], k, r_pos, valid_mask=pos_valid)
+                loss_neg = semantic_rule_loss(cf_logits[m:], k, r_neg, valid_mask=neg_valid)
 
                 loss = (anchor_coef * loss_anchor + kl_other_coef * loss_kl_other
                         + pos_coef * loss_pos + neg_coef * loss_neg)
 
             stepper.backward(loss)
+
+            with torch.no_grad():
+                pv = int(pos_valid.sum().item())
+                nv = int(neg_valid.sum().item())
+                pos_valid_cnt += pv
+                pos_total += m
+                if pv > 0:
+                    pos_hits += int((cf_logits[:m].argmax(-1)[pos_valid] == k).sum().item())
+                neg_valid_cnt += nv
+                neg_total += m
+                if nv > 0:
+                    neg_supp += int((cf_logits[m:].argmax(-1)[neg_valid] != k).sum().item())
+
             tot_a += loss_anchor.item()
             tot_p += loss_pos.item()
             tot_n += loss_neg.item()
             bar.update()
             bar.set_postfix(
-                anc=f"{tot_a / bar.n:.3f}",
-                pos=f"{pos_hits / max(pos_seen, 1):.2f}",
-                neg=f"{neg_supp / max(neg_seen, 1):.2f}",
+                anc=f"{loss_anchor.item():.3f}",
+                pv=f"{pos_valid_cnt / max(pos_total, 1):.0%}",
+                pos=f"{pos_hits / max(pos_valid_cnt, 1):.0%}",
+                neg=f"{neg_supp / max(neg_valid_cnt, 1):.0%}",
             )
 
-        n = len(train_loader)
+        steps = len(train_loader)
         stats = {
             "epoch": epoch + 1,
-            "anchor_loss": tot_a / n,
-            "pos_loss": tot_p / n,
-            "neg_loss": tot_n / n,
-            "pos_acc": pos_hits / max(pos_seen, 1),
-            "neg_suppressed": neg_supp / max(neg_seen, 1),
+            "anchor_loss": tot_a / steps,
+            "pos_loss": tot_p / steps,
+            "neg_loss": tot_n / steps,
+            "pos_valid": pos_valid_cnt / max(pos_total, 1),
+            "pos_acc": pos_hits / max(pos_valid_cnt, 1),
+            "neg_valid": neg_valid_cnt / max(neg_total, 1),
+            "neg_supp": neg_supp / max(neg_valid_cnt, 1),
         }
         history.append(stats)
-        bar.write(f"align {epoch + 1}/{epochs}  anchor {stats['anchor_loss']:.4f}  "
-                  f"pos_cf {stats['pos_acc']:.1%}  neg_suppressed {stats['neg_suppressed']:.1%}")
+        print(
+            f"align {epoch + 1}/{epochs}  anchor {stats['anchor_loss']:.4f}  "
+            f"pos_cf {stats['pos_acc']:.1%} (valid {stats['pos_valid']:.0%})  "
+            f"neg_supp {stats['neg_supp']:.1%} (valid {stats['neg_valid']:.0%})"
+        )
     bar.close()
 
     aligned.eval().requires_grad_(False)
     if out_dir is not None:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        save_weights(aligned.model, out_dir / "classifier.safetensors")
+        aligned.save(out_dir / "classifier.safetensors")
         if classifier_cfg is not None:
             save_yaml(classifier_cfg, out_dir / "config.yaml")
     return aligned, history

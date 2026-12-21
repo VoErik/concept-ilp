@@ -3,14 +3,16 @@ import torch
 import torch.nn.functional as F
 
 from concepts import _replace_tokens
-from rules import RuleSet, apply_thresholds, fidelity, fit_thresholds, predicate, presence
-
-
-def _to_numpy(x, dtype):
-    """Convert a tensor or array (including GPU tensors) to a NumPy array of ``dtype``."""
-    if isinstance(x, torch.Tensor):
-        x = x.detach().cpu().numpy()
-    return np.asarray(x, dtype=dtype)
+from rules import (
+    RuleSet,
+    _candidate_thresholds,
+    _to_numpy,
+    apply_thresholds,
+    fidelity,
+    fit_thresholds,
+    predicate,
+    presence,
+)
 
 
 def _sae_reconstruct(sae, tokens):
@@ -232,20 +234,6 @@ def linear_probe(x_train, y_train, x_test, l2=1e-3, max_iter=60):
         opt.step(closure)
     with torch.no_grad():
         return (x_tr @ w + b).argmax(-1), (x_te @ w + b).argmax(-1)
-
-
-def _candidate_thresholds(col, max_bins=32):
-    """Sorted candidate thresholds ``t`` for splitting ``col <= t`` vs. ``col > t``."""
-    lo, hi = col.min(), col.max()
-    if not (lo < hi):
-        return np.empty(0, dtype=col.dtype)
-    pos = col[col > 0]
-    if len(pos) > 0 and (col <= 0).any():
-        qs = np.quantile(pos, np.linspace(0.05, 0.95, max(max_bins - 1, 1)))
-        ts = np.unique(np.concatenate([[0.0], qs]))
-    else:
-        ts = np.unique(np.quantile(col, np.linspace(0.02, 0.98, max_bins)))
-    return ts[ts < hi]
 
 
 class DecisionTree:
