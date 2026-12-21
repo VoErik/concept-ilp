@@ -48,24 +48,43 @@ def _fiedler(w, seed=0):
     return lam, inv_sqrt_d * v1
 
 
-def maskcut_image(tokens, grid, tau=0.25, max_regions=10, min_patches=None, max_area=0.45,
-                  max_border=0.45, max_ncut=0.35, foreground=None, eps=1e-5):
-    """Discover object regions in one image via MaskCut (iterative Normalized Cuts, Wang et al. 2023).
+def _connected_components(indices_1d, rows, cols):
+    """Split a 1D array of flat patch indices into 4-connected components (list of 1D numpy arrays)."""
+    if len(indices_1d) == 0:
+        return []
+    mask_2d = np.zeros((rows, cols), dtype=bool)
+    mask_2d[indices_1d // cols, indices_1d % cols] = True
+    labeled, n_comp = ndimage.label(mask_2d)
+    flat_labels = labeled.ravel()
+    return [np.flatnonzero(flat_labels == cid) for cid in range(1, n_comp + 1)]
 
-    Builds the cosine affinity graph over the image's spatial patch tokens, iteratively extracts the
-    connected component containing the strongest Fiedler seed patch, rejects background-like cuts
-    (spanning too much area or image border), and masks each extracted region out of the graph.
+
+def maskcut_image(tokens, grid, tau_fg=0.20, tau_split=0.45, max_regions=10, min_patches=None,
+                  max_area=0.45, max_border=0.45, max_ncut_fg=0.40, split_ncut=0.25,
+                  foreground=None, eps=1e-5):
+    """Discover individual object regions in one image via centered two-stage MaskCut.
+
+    1. **Center patch tokens** across the image (removing ViT cone anisotropy so object vs.
+       background and distinct touching objects separate cleanly).
+    2. **Outer foreground loop**: iteratively cuts foreground from background using ``tau_fg``,
+       always picking the non-background side (smaller border overlap) and extracting *all* of its
+       connected components (so isolated objects are never dropped).
+    3. **Recursive object split**: recursively applies Normalized Cut with a tighter threshold
+       ``tau_split`` inside each foreground blob (largest first) whenever ``1 - lambda_1 <= split_ncut``,
+       splitting touching/merged objects into individual instances while keeping cohesive objects intact.
 
     Args:
         tokens (torch.Tensor): ``[R, D]`` spatial patch tokens for one image.
         grid (tuple[int, int]): Patch grid ``(rows, cols)`` with ``rows * cols == R``.
-        tau (float): Cosine similarity threshold for edges in the affinity graph.
+        tau_fg (float): Centered cosine similarity threshold for foreground vs. background graph.
+        tau_split (float): Centered cosine similarity threshold for splitting touching objects.
         max_regions (int): Maximum regions to extract.
         min_patches (int | None): Minimum patch count per region (defaults to ``max(2, round(0.003 * R))``).
-        max_area (float): Reject components covering more than this share of patches (background).
-        max_border (float): Reject components covering more than this share of border patches.
-        max_ncut (float): Stop when ``1 - lambda_1 > max_ncut`` (remaining graph has no clean cut).
-        foreground (torch.Tensor, optional): ``[R]`` bool mask restricting search to foreground patches.
+        max_area (float): Reject foreground blobs covering more than this share of patches.
+        max_border (float): Reject foreground blobs covering more than this share of border patches.
+        max_ncut_fg (float): Stop outer foreground extraction when ``1 - lambda_1 > max_ncut_fg``.
+        split_ncut (float): Recursively split a foreground blob when its internal ``1 - lambda_1 <= split_ncut``.
+        foreground (torch.Tensor, optional): ``[R]`` bool pre-computed foreground mask (skips outer loop).
         eps (float): Floor edge weight for disconnected patch pairs.
 
     Returns:
@@ -76,60 +95,91 @@ def maskcut_image(tokens, grid, tau=0.25, max_regions=10, min_patches=None, max_
     if min_patches is None:
         min_patches = max(2, round(0.003 * r))
 
-    normed = F.normalize(tokens.float(), dim=-1)
+    centered = tokens.float() - tokens.float().mean(dim=0, keepdim=True)
+    normed = F.normalize(centered, dim=-1)
     sim = normed @ normed.T
-    w_full = torch.where(sim >= tau, torch.ones_like(sim), torch.full_like(sim, eps))
-    w_full.fill_diagonal_(1.0)
 
-    border = np.zeros((rows, cols), dtype=bool)
-    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+    border = np.zeros(r, dtype=bool)
+    b2d = border.reshape(rows, cols)
+    b2d[0, :] = b2d[-1, :] = b2d[:, 0] = b2d[:, -1] = True
     border_total = float(border.sum())
 
-    active = torch.ones(r, dtype=torch.bool, device=tokens.device)
+    # Stage 1: foreground connected blobs
+    fg_blobs = []
     if foreground is not None:
-        active &= foreground.to(tokens.device, dtype=torch.bool)
+        fg_idx = np.flatnonzero(foreground.detach().cpu().numpy().astype(bool))
+        for comp in _connected_components(fg_idx, rows, cols):
+            if len(comp) >= min_patches:
+                fg_blobs.append(comp)
+    else:
+        w_fg = torch.where(sim >= tau_fg, torch.ones_like(sim), torch.full_like(sim, eps))
+        w_fg.fill_diagonal_(1.0)
+        active = torch.ones(r, dtype=torch.bool, device=tokens.device)
+        for it in range(6):
+            idx = active.nonzero().flatten()
+            if len(idx) < max(min_patches, 2):
+                break
+            lam, y = _fiedler(w_fg[idx][:, idx], seed=it)
+            if 1.0 - lam > max_ncut_fg:
+                break
 
-    found = []
-    max_iters = max_regions * 2 + 4
-    for it in range(max_iters):
-        if len(found) >= max_regions:
-            break
-        idx = active.nonzero().flatten()
-        if len(idx) < max(min_patches, 2):
-            break
-        w_sub = w_full[idx][:, idx]
-        lam, y = _fiedler(w_sub, seed=it)
-        if 1.0 - lam > max_ncut:
-            break
+            pos_idx = idx[y >= 0].cpu().numpy()
+            neg_idx = idx[y < 0].cpu().numpy()
+            if len(pos_idx) == 0 or len(neg_idx) == 0:
+                break
+            pos_border = float(border[pos_idx].sum()) / border_total
+            neg_border = float(border[neg_idx].sum()) / border_total
+            if abs(pos_border - neg_border) > 0.02:
+                chosen = pos_idx if pos_border < neg_border else neg_idx
+            else:
+                chosen = pos_idx if len(pos_idx) <= len(neg_idx) else neg_idx
 
-        seed_pos = int(y.abs().argmax().item())
-        side = (y > 0) if y[seed_pos].item() >= 0 else (y < 0)
-        seed_flat = int(idx[seed_pos].item())
+            active[torch.from_numpy(chosen).to(tokens.device)] = False
+            for comp in _connected_components(chosen, rows, cols):
+                n_comp = len(comp)
+                if n_comp < min_patches:
+                    continue
+                if n_comp / float(r) > max_area or float(border[comp].sum()) / border_total > max_border:
+                    continue
+                fg_blobs.append(comp)
 
-        mask_2d = np.zeros((rows, cols), dtype=bool)
-        sel = idx[side].cpu().numpy()
-        mask_2d[sel // cols, sel % cols] = True
-        labeled, _ = ndimage.label(mask_2d)
-        comp_id = int(labeled[seed_flat // cols, seed_flat % cols])
-        if comp_id == 0:
-            active[seed_flat] = False
+    # Stage 2: recursively split multi-object foreground blobs (largest first)
+    w_split = torch.where(sim >= tau_split, torch.ones_like(sim), torch.full_like(sim, eps))
+    w_split.fill_diagonal_(1.0)
+
+    queue = list(fg_blobs)
+    final = []
+    split_seed = 0
+    while queue:
+        queue.sort(key=len)
+        comp = queue.pop()
+        if len(comp) < 2 * min_patches or len(final) + len(queue) + 1 >= max_regions:
+            final.append(comp)
             continue
-        comp_2d = labeled == comp_id
-        comp_flat = torch.from_numpy(np.flatnonzero(comp_2d.ravel())).to(tokens.device)
-        active[comp_flat] = False
 
-        n_comp = len(comp_flat)
-        area_frac = n_comp / float(r)
-        border_frac = float((comp_2d & border).sum()) / border_total
-        if n_comp < min_patches or area_frac > max_area or border_frac > max_border:
+        comp_t = torch.from_numpy(comp).to(tokens.device)
+        lam, y = _fiedler(w_split[comp_t][:, comp_t], seed=split_seed)
+        split_seed += 1
+        if 1.0 - lam > split_ncut:
+            final.append(comp)
             continue
-        found.append(comp_flat.cpu())
 
-    # Sort discovered regions largest first
-    found.sort(key=len, reverse=True)
+        y_np = y.cpu().numpy()
+        parts = []
+        for side_mask in (y_np >= 0, y_np < 0):
+            for sub in _connected_components(comp[side_mask], rows, cols):
+                if len(sub) >= min_patches:
+                    parts.append(sub)
+        if len(parts) <= 1:
+            final.append(comp)
+        else:
+            queue.extend(parts)
+
+    final.sort(key=len, reverse=True)
+    final = final[:max_regions]
     out = torch.full((r,), -1, dtype=torch.long)
-    for rid, patches in enumerate(found):
-        out[patches] = rid
+    for rid, patches in enumerate(final):
+        out[torch.from_numpy(patches)] = rid
     return out
 
 
@@ -160,22 +210,25 @@ def _pool_region(z_region, mode="top2"):
 
 
 @torch.no_grad()
-def extract_regions(model, loader, layer, device, sae=None, use_sae_recon=False, use_sae_fg=False,
-                    pool="top2", tau=0.25, max_regions=10, min_patches=None, max_area=0.45,
-                    max_border=0.45, max_ncut=0.35):
+def extract_regions(model, loader, layer, device, sae=None, region_layer=None, use_sae_recon=False,
+                    use_sae_fg=False, pool="top2", tau_fg=0.20, tau_split=0.45, max_regions=10,
+                    min_patches=None, max_area=0.45, max_border=0.45, max_ncut_fg=0.40, split_ncut=0.25):
     """Discover unsupervised MaskCut regions over a split and (optionally) pool SAE concepts per region.
 
     Args:
         model (toolbox.torch.VisionModel): The classifier.
         loader (DataLoader): Unshuffled loader (outputs follow its order).
-        layer (str): Layer whose spatial tokens drive region discovery (and SAE encoding).
+        layer (str): Layer where the SAE encodes patch concepts (and default layer for region discovery).
         device (torch.device): Device to run on.
         sae (toolbox.torch.SparseAutoencoder, optional): If given, pools SAE concept strengths per region.
+        region_layer (str, optional): Separate layer whose tokens drive MaskCut (e.g. an earlier block
+            like ``blocks.6`` with sharper local object boundaries while pooling ``blocks.8`` SAE concepts).
         use_sae_recon (bool): Run MaskCut on ``sae(tokens)[0]`` instead of raw ``tokens``.
         use_sae_fg (bool): Pre-filter patches using `sae_foreground` before MaskCut.
         pool (str): Per-region concept pooling: ``"top2"`` (mean of top-2 patches, default), ``"max"``,
             or ``"mean"``.
-        tau, max_regions, min_patches, max_area, max_border, max_ncut: Passed to `maskcut_image`.
+        tau_fg, tau_split, max_regions, min_patches, max_area, max_border, max_ncut_fg, split_ncut:
+            Passed to `maskcut_image`.
 
     Returns:
         dict: ``regions`` ``[N, R]`` long (``-1`` background, ``0..K-1`` per image), ``grid``
@@ -186,6 +239,8 @@ def extract_regions(model, loader, layer, device, sae=None, use_sae_recon=False,
     model.eval()
     if sae is not None:
         sae.eval()
+    reg_layer = region_layer or layer
+    read_layers = sorted({layer, reg_layer})
 
     all_regions, all_logits, all_labels = [], [], []
     image_idx, region_id, area_list, cy_list, cx_list, ybot_list, strength_list = [], [], [], [], [], [], []
@@ -194,18 +249,21 @@ def extract_regions(model, loader, layer, device, sae=None, use_sae_recon=False,
 
     for batch in loader:
         x = batch["image"].to(device)
-        out = model.run_with_features(x, layers=[layer])
+        out = model.run_with_features(x, layers=read_layers)
         tokens, grid = model.spatial_tokens(out.features[layer])
+        cut_tokens, reg_grid = model.spatial_tokens(out.features[reg_layer])
+        if reg_grid != grid:
+            raise ValueError(f"region_layer grid {reg_grid} does not match layer grid {grid}")
         rows, cols = grid
         r = rows * cols
 
         z = None
-        cut_tokens = tokens
         if sae is not None:
             flat = tokens.float().reshape(-1, tokens.shape[-1])
             if use_sae_recon:
                 recon_flat, z_flat = sae(flat)
-                cut_tokens = recon_flat.view_as(tokens)
+                if reg_layer == layer:
+                    cut_tokens = recon_flat.view_as(tokens)
             else:
                 z_flat = sae.encode(flat)
             z = z_flat.view(len(x), r, -1)
@@ -221,8 +279,9 @@ def extract_regions(model, loader, layer, device, sae=None, use_sae_recon=False,
         for b in range(len(x)):
             fg = fg_batch[b] if fg_batch is not None else None
             reg = maskcut_image(
-                cut_tokens[b], grid, tau=tau, max_regions=max_regions, min_patches=min_patches,
-                max_area=max_area, max_border=max_border, max_ncut=max_ncut, foreground=fg,
+                cut_tokens[b], grid, tau_fg=tau_fg, tau_split=tau_split, max_regions=max_regions,
+                min_patches=min_patches, max_area=max_area, max_border=max_border,
+                max_ncut_fg=max_ncut_fg, split_ncut=split_ncut, foreground=fg,
             )
             batch_regions.append(reg)
             n_reg = int(reg.max().item()) + 1
