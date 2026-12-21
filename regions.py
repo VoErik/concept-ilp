@@ -59,32 +59,75 @@ def _connected_components(indices_1d, rows, cols):
     return [np.flatnonzero(flat_labels == cid) for cid in range(1, n_comp + 1)]
 
 
-def maskcut_image(tokens, grid, tau_fg=0.20, tau_split=0.45, max_regions=10, min_patches=None,
-                  max_area=0.45, max_border=0.45, max_ncut_fg=0.40, split_ncut=0.25,
-                  foreground=None, eps=1e-5):
-    """Discover individual object regions in one image via centered two-stage MaskCut.
+def _otsu_threshold(values, n_bins=64):
+    """Exact 1D Otsu threshold maximizing between-class variance."""
+    v = np.asarray(values, dtype=np.float64)
+    lo, hi = float(v.min()), float(v.max())
+    if not (lo < hi):
+        return hi
+    hist, edges = np.histogram(v, bins=n_bins, range=(lo, hi))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    w0 = np.cumsum(hist).astype(np.float64)
+    w1 = w0[-1] - w0
+    m0 = np.cumsum(hist * centers)
+    m_total = m0[-1]
+    valid = (w0 > 0) & (w1 > 0)
+    if not valid.any():
+        return 0.5 * (lo + hi)
+    mu0 = m0[valid] / w0[valid]
+    mu1 = (m_total - m0[valid]) / w1[valid]
+    var_between = w0[valid] * w1[valid] * (mu0 - mu1) ** 2
+    best = int(np.flatnonzero(valid)[int(np.argmax(var_between))])
+    return float(edges[best + 1])
 
-    1. **Center patch tokens** across the image (removing ViT cone anisotropy so object vs.
-       background and distinct touching objects separate cleanly).
-    2. **Outer foreground loop**: iteratively cuts foreground from background using ``tau_fg``,
-       always picking the non-background side (smaller border overlap) and extracting *all* of its
-       connected components (so isolated objects are never dropped).
-    3. **Recursive object split**: recursively applies Normalized Cut with a tighter threshold
-       ``tau_split`` inside each foreground blob (largest first) whenever ``1 - lambda_1 <= split_ncut``,
-       splitting touching/merged objects into individual instances while keeping cohesive objects intact.
+
+def border_foreground(tokens, grid, border_frac=0.15, bias=0.0):
+    """Unsupervised foreground mask ``[R]`` bool via border-affinity Otsu thresholding.
+
+    Computes each patch's mean cosine similarity to its top-``k`` most similar image-border patches
+    (``k = round(border_frac * n_border)``): background regions—even under lighting gradients or
+    multi-part backgrounds like sky + grass—match many border patches, while foreground objects do
+    not. Otsu's threshold cleanly separates the two modes without slicing the background.
+    """
+    rows, cols = grid
+    r = rows * cols
+    border = np.zeros(r, dtype=bool)
+    b2d = border.reshape(rows, cols)
+    b2d[0, :] = b2d[-1, :] = b2d[:, 0] = b2d[:, -1] = True
+    border_idx = torch.from_numpy(np.flatnonzero(border)).to(tokens.device)
+
+    raw_normed = F.normalize(tokens.float(), dim=-1)
+    b_sim = raw_normed @ raw_normed[border_idx].T  # [R, n_border]
+    k = max(4, min(len(border_idx), round(border_frac * len(border_idx))))
+    bg_score = b_sim.topk(k, dim=1).values.mean(dim=1).cpu().numpy()
+    thresh = _otsu_threshold(bg_score) + bias
+    return torch.from_numpy(bg_score <= thresh)
+
+
+def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None,
+                  max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=0.0,
+                  foreground=None, eps=1e-5):
+    """Discover individual object regions in one image via foreground gating + recursive NCut.
+
+    1. **Foreground mask**: uses `border_foreground` (border-affinity Otsu thresholding, or a caller-
+       provided ``foreground`` mask) to isolate all foreground objects cleanly without slicing
+       background lighting gradients or dropping isolated objects.
+    2. **Recursive object split**: centers patch tokens across the image (removing ViT cone
+       anisotropy) and recursively applies Normalized Cut (``tau_split``, ``split_ncut``) inside
+       each connected foreground blob (largest first), splitting touching objects into individual
+       instances while keeping cohesive objects intact.
 
     Args:
         tokens (torch.Tensor): ``[R, D]`` spatial patch tokens for one image.
         grid (tuple[int, int]): Patch grid ``(rows, cols)`` with ``rows * cols == R``.
-        tau_fg (float): Centered cosine similarity threshold for foreground vs. background graph.
         tau_split (float): Centered cosine similarity threshold for splitting touching objects.
         max_regions (int): Maximum regions to extract.
         min_patches (int | None): Minimum patch count per region (defaults to ``max(2, round(0.003 * R))``).
-        max_area (float): Reject foreground blobs covering more than this share of patches.
-        max_border (float): Reject foreground blobs covering more than this share of border patches.
-        max_ncut_fg (float): Stop outer foreground extraction when ``1 - lambda_1 > max_ncut_fg``.
+        max_area (float): Reject final regions covering more than this share of patches.
+        max_border (float): Reject final regions covering more than this share of border patches.
         split_ncut (float): Recursively split a foreground blob when its internal ``1 - lambda_1 <= split_ncut``.
-        foreground (torch.Tensor, optional): ``[R]`` bool pre-computed foreground mask (skips outer loop).
+        fg_bias (float): Offset added to Otsu's foreground threshold (negative = tighter foreground).
+        foreground (torch.Tensor, optional): ``[R]`` bool pre-computed foreground mask.
         eps (float): Floor edge weight for disconnected patch pairs.
 
     Returns:
@@ -95,55 +138,20 @@ def maskcut_image(tokens, grid, tau_fg=0.20, tau_split=0.45, max_regions=10, min
     if min_patches is None:
         min_patches = max(2, round(0.003 * r))
 
-    centered = tokens.float() - tokens.float().mean(dim=0, keepdim=True)
-    normed = F.normalize(centered, dim=-1)
-    sim = normed @ normed.T
-
     border = np.zeros(r, dtype=bool)
     b2d = border.reshape(rows, cols)
     b2d[0, :] = b2d[-1, :] = b2d[:, 0] = b2d[:, -1] = True
     border_total = float(border.sum())
 
     # Stage 1: foreground connected blobs
-    fg_blobs = []
-    if foreground is not None:
-        fg_idx = np.flatnonzero(foreground.detach().cpu().numpy().astype(bool))
-        for comp in _connected_components(fg_idx, rows, cols):
-            if len(comp) >= min_patches:
-                fg_blobs.append(comp)
-    else:
-        w_fg = torch.where(sim >= tau_fg, torch.ones_like(sim), torch.full_like(sim, eps))
-        w_fg.fill_diagonal_(1.0)
-        active = torch.ones(r, dtype=torch.bool, device=tokens.device)
-        for it in range(6):
-            idx = active.nonzero().flatten()
-            if len(idx) < max(min_patches, 2):
-                break
-            lam, y = _fiedler(w_fg[idx][:, idx], seed=it)
-            if 1.0 - lam > max_ncut_fg:
-                break
+    fg = border_foreground(tokens, grid, bias=fg_bias) if foreground is None else foreground.detach().cpu().bool()
+    fg_idx = np.flatnonzero(fg.numpy())
+    fg_blobs = [comp for comp in _connected_components(fg_idx, rows, cols) if len(comp) >= min_patches]
 
-            pos_idx = idx[y >= 0].cpu().numpy()
-            neg_idx = idx[y < 0].cpu().numpy()
-            if len(pos_idx) == 0 or len(neg_idx) == 0:
-                break
-            pos_border = float(border[pos_idx].sum()) / border_total
-            neg_border = float(border[neg_idx].sum()) / border_total
-            if abs(pos_border - neg_border) > 0.02:
-                chosen = pos_idx if pos_border < neg_border else neg_idx
-            else:
-                chosen = pos_idx if len(pos_idx) <= len(neg_idx) else neg_idx
-
-            active[torch.from_numpy(chosen).to(tokens.device)] = False
-            for comp in _connected_components(chosen, rows, cols):
-                n_comp = len(comp)
-                if n_comp < min_patches:
-                    continue
-                if n_comp / float(r) > max_area or float(border[comp].sum()) / border_total > max_border:
-                    continue
-                fg_blobs.append(comp)
-
-    # Stage 2: recursively split multi-object foreground blobs (largest first)
+    # Stage 2: recursively split multi-object foreground blobs using image-centered cosine affinity
+    centered = tokens.float() - tokens.float().mean(dim=0, keepdim=True)
+    normed = F.normalize(centered, dim=-1)
+    sim = normed @ normed.T
     w_split = torch.where(sim >= tau_split, torch.ones_like(sim), torch.full_like(sim, eps))
     w_split.fill_diagonal_(1.0)
 
@@ -175,10 +183,17 @@ def maskcut_image(tokens, grid, tau_fg=0.20, tau_split=0.45, max_regions=10, min
         else:
             queue.extend(parts)
 
-    final.sort(key=len, reverse=True)
-    final = final[:max_regions]
+    # Filter any surviving background-like regions after splitting
+    kept = [
+        comp for comp in final
+        if len(comp) >= min_patches
+        and len(comp) / float(r) <= max_area
+        and float(border[comp].sum()) / border_total <= max_border
+    ]
+    kept.sort(key=len, reverse=True)
+    kept = kept[:max_regions]
     out = torch.full((r,), -1, dtype=torch.long)
-    for rid, patches in enumerate(final):
+    for rid, patches in enumerate(kept):
         out[torch.from_numpy(patches)] = rid
     return out
 
@@ -211,9 +226,9 @@ def _pool_region(z_region, mode="top2"):
 
 @torch.no_grad()
 def extract_regions(model, loader, layer, device, sae=None, region_layer=None, use_sae_recon=False,
-                    use_sae_fg=False, pool="top2", tau_fg=0.20, tau_split=0.45, max_regions=10,
-                    min_patches=None, max_area=0.45, max_border=0.45, max_ncut_fg=0.40, split_ncut=0.25):
-    """Discover unsupervised MaskCut regions over a split and (optionally) pool SAE concepts per region.
+                    use_sae_fg=False, pool="top2", tau_split=0.45, max_regions=10, min_patches=None,
+                    max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=0.0):
+    """Discover unsupervised regions over a split and (optionally) pool SAE concepts per region.
 
     Args:
         model (toolbox.torch.VisionModel): The classifier.
@@ -221,13 +236,13 @@ def extract_regions(model, loader, layer, device, sae=None, region_layer=None, u
         layer (str): Layer where the SAE encodes patch concepts (and default layer for region discovery).
         device (torch.device): Device to run on.
         sae (toolbox.torch.SparseAutoencoder, optional): If given, pools SAE concept strengths per region.
-        region_layer (str, optional): Separate layer whose tokens drive MaskCut (e.g. an earlier block
-            like ``blocks.6`` with sharper local object boundaries while pooling ``blocks.8`` SAE concepts).
-        use_sae_recon (bool): Run MaskCut on ``sae(tokens)[0]`` instead of raw ``tokens``.
-        use_sae_fg (bool): Pre-filter patches using `sae_foreground` before MaskCut.
+        region_layer (str, optional): Separate layer whose tokens drive region discovery (e.g. an earlier
+            block like ``blocks.6`` with sharper local boundaries while pooling ``blocks.8`` SAE concepts).
+        use_sae_recon (bool): Run region discovery on ``sae(tokens)[0]`` instead of raw ``tokens``.
+        use_sae_fg (bool): Use `sae_foreground` instead of `border_foreground` for Stage 1.
         pool (str): Per-region concept pooling: ``"top2"`` (mean of top-2 patches, default), ``"max"``,
             or ``"mean"``.
-        tau_fg, tau_split, max_regions, min_patches, max_area, max_border, max_ncut_fg, split_ncut:
+        tau_split, max_regions, min_patches, max_area, max_border, split_ncut, fg_bias:
             Passed to `maskcut_image`.
 
     Returns:
@@ -279,9 +294,9 @@ def extract_regions(model, loader, layer, device, sae=None, region_layer=None, u
         for b in range(len(x)):
             fg = fg_batch[b] if fg_batch is not None else None
             reg = maskcut_image(
-                cut_tokens[b], grid, tau_fg=tau_fg, tau_split=tau_split, max_regions=max_regions,
+                cut_tokens[b], grid, tau_split=tau_split, max_regions=max_regions,
                 min_patches=min_patches, max_area=max_area, max_border=max_border,
-                max_ncut_fg=max_ncut_fg, split_ncut=split_ncut, foreground=fg,
+                split_ncut=split_ncut, fg_bias=fg_bias, foreground=fg,
             )
             batch_regions.append(reg)
             n_reg = int(reg.max().item()) + 1
