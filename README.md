@@ -15,10 +15,10 @@ Rules that explain a trained image classifier, learned over the concepts of spar
 4. **Relevant concepts** (`concepts.relevance`, `concepts.select_concepts`): per class, the concepts
    with the largest mean attribution over the images predicted as the class, deduplicated by
    activation correlation so correlated twins do not crowd out distinct concepts.
-5. **Rules** (`rules.fit_thresholds`, `rules.learn_rules`, `rules.RuleSet`): concepts are binarized
-   with per-concept MI-optimal thresholds; Popper learns, per class, a compact balanced task (with
-   targeted negated inhibitory predicates) reproducing the classifier's predictions, and `RuleSet`
-   resolves multi-class predictions as a precision-ordered decision list.
+5. **Rules** (`rules.presence`, `rules.learn_rules`, `rules.RuleSet`): concepts are binarized
+   against their 99th-percentile training strength; Popper learns, per class, a compact balanced
+   task over positive concepts reproducing the classifier's predictions (with optional negated
+   predicates), and `RuleSet` resolves multi-class predictions as a precision-ordered decision list.
 6. **Removal examples** (`removal.removal_examples`, `removal.group_removal_examples`): on the
    training images, concepts that always occur together cannot be told apart. For an image and a
    concept present in it, the patches where the concept is on (widened by a ring) are inpainted with

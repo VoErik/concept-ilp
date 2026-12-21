@@ -401,15 +401,15 @@ def _select_class_predicates(present, positive, names, max_preds=12, max_neg=4, 
 
 def learn_rules(folder, present, names, predictions, classes, noisy=True, timeout=120, max_train=600,
                 extra_present=None, extra_predictions=None, extra_source=None, max_extra=400,
-                max_preds=12, max_neg=4, relevant_names=None, seed=0, **task):
+                max_preds=12, max_neg=0, relevant_names=None, seed=0, **task):
     """Learn rules for each class from the classifier's predictions, one Popper run per class
     (concurrent) in ``folder/class<k>``; ``task`` goes to `write_task` (e.g. ``max_body``,
     ``max_clauses``). Classes never predicted get no rules.
 
     By default, builds a compact class-balanced task (up to ``max_train`` real images plus up to
     ``max_extra`` non-trivial removal counterfactuals) and prunes each class's Popper bias to
-    ``max_preds`` positive predicates plus ``max_neg`` inhibitory ``not_<pred>`` predicates so
-    Popper searches cleanly without timing out.
+    ``max_preds`` positive predicates (plus ``max_neg`` optional inhibitory ``not_<pred>``
+    predicates) so Popper searches cleanly without timing out.
 
     Returns:
         dict[int, Rules]: Rules per class.
