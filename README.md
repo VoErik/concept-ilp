@@ -88,4 +88,5 @@ SWI-Prolog 9.1.12 or newer on the system (`swipl --version`; Ubuntu: `ppa:swi-pr
 - `rules.py`: Popper tasks, rules per class, fidelity to the classifier
 - `viz.py`: a concept on the images where it is strongest (`show_concept`), one image with its concepts (`show_image`)
 - `removal.py`: ROAD imputation, concept masks, removal examples (inpainted patches, single concepts)
-- `rules.ipynb`: steps 3 to 6 for a concept run
+- `diagnose.py`: Phase 1 diagnostic funnel (hard SAE replacement, token role, probe ceilings, MI thresholds, multi-class rule evaluation)
+- `rules.ipynb`: steps 3 to 6 and diagnostics for a concept run
