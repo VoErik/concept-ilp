@@ -285,6 +285,88 @@ def select_concepts(out, n_classes, top=8, max_corr=0.75, pool=64):
     return relevant, rel
 
 
+def find_broader_concepts(out, layer, concept, sae=None, top=8, q=0.99, threshold=0.3, max_freq=0.75):
+    """Find broader (parent/superclass) concepts for a narrow or confounded ``concept`` at ``layer``.
+
+    Surfaces candidates that fire whenever ``concept`` fires (high ``P(c | concept)``), also fire on
+    scenes where ``concept`` is absent (strictly broader, ``1 - P(concept | c)`` high, excluding
+    ubiquitous background concepts with ``freq > max_freq``), and—when ``sae`` is passed—align with
+    ``concept``'s decoder direction (separating e.g. *large cube* from co-occurring *large cylinder*).
+
+    Args:
+        out (dict): `encode` output on the training split.
+        layer (str): Layer name.
+        concept (int): Narrow/confounded concept index (e.g. *gray cube*).
+        sae (toolbox.torch.SparseAutoencoder, optional): Layer's SAE (for decoder cosine similarity).
+        top (int): Number of candidates to return.
+        q (float): Reference quantile for binarization.
+        threshold (float): Share of reference strength to count a concept as on.
+        max_freq (float): Exclude ubiquitous concepts active in more than this share of images.
+
+    Returns:
+        list[dict]: Ranked candidate dicts with ``concept``, ``score``, ``recall_old``, ``freq``,
+        ``extra_frac``, and ``dec_cos``.
+    """
+    strength = out["strength"][layer].float()
+    on_vals = strength.where(strength > 0, torch.nan)
+    ref = on_vals.nanquantile(q, dim=0).nan_to_num(torch.inf)
+    on = strength >= threshold * ref[None, :]  # [N, C]
+    old = on[:, concept]
+    old_sum = old.float().sum().clamp(min=1.0)
+    c_sum = on.float().sum(0)
+    both = (on & old[:, None]).float().sum(0)
+
+    freq = c_sum / float(len(on))
+    recall_old = both / old_sum                    # P(c | old)
+    extra_frac = 1.0 - (both / c_sum.clamp(min=1)) # 1 - P(old | c): share of c's fires outside old
+
+    if sae is not None and hasattr(sae, "W_dec"):
+        w = F.normalize(sae.W_dec.detach().float().cpu(), dim=-1)
+        dec_cos = w @ w[concept]
+        score = recall_old * extra_frac * dec_cos.clamp(min=0.05)
+    else:
+        dec_cos = torch.zeros_like(freq)
+        score = recall_old * extra_frac
+
+    valid = (c_sum > 0) & (freq <= max_freq) & (recall_old >= 0.4) & (extra_frac >= 0.15)
+    valid[concept] = False
+    if valid.sum().item() < top:
+        valid = (c_sum > 0) & (freq <= max_freq) & (extra_frac > 0.05)
+        valid[concept] = False
+
+    ranked_score = score.where(valid, torch.full_like(score, float("-inf")))
+    k = min(top, int(valid.sum().item()))
+    top_idx = ranked_score.topk(k).indices.tolist() if k > 0 else []
+    return [
+        {
+            "concept": int(c),
+            "score": float(score[c].item()),
+            "recall_old": float(recall_old[c].item()),
+            "freq": float(freq[c].item()),
+            "extra_frac": float(extra_frac[c].item()),
+            "dec_cos": float(dec_cos[c].item()),
+        }
+        for c in top_idx
+    ]
+
+
+def find_concept_cluster(out, layer, concept, min_corr=0.6, top=16):
+    """Find ``concept`` and all its correlated SAE twins (Pearson ``r >= min_corr`` on ``strength``).
+
+    Returns:
+        list[tuple[int, float]]: ``(concept_id, corr)`` sorted descending, starting with ``concept``.
+    """
+    mat = out["strength"][layer].float()
+    centered = mat - mat.mean(0, keepdim=True)
+    norms = centered.norm(dim=0).clamp(min=1e-8)
+    unit = centered / norms[None, :]
+    corrs = unit.T @ unit[:, concept]
+    corrs[concept] = 1.0
+    order = corrs.argsort(descending=True).tolist()
+    cluster = [(int(c), float(corrs[c].item())) for c in order if c == concept or corrs[c].item() >= min_corr]
+    return cluster[:top]
+
+
 @torch.no_grad()
 def patch_concepts(model, sae, x, layer):
     """Each patch's concepts at a layer for a batch of images: ``([B, R, n_concepts], (rows, cols))``."""
