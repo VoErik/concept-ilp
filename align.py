@@ -15,23 +15,30 @@ from concepts import _replace_tokens, find_concept_cluster
 
 @dataclass
 class ReplaceEdit:
-    """Rule correction: broaden/replace a confounded concept with a broader concept for ``class_id``.
+    """Rule correction: broaden/replace a confounded concept with one or more broader/sibling concepts
+    for ``class_id``.
 
     Example: ``ReplaceEdit(class_id=0, old_concept=23, new_concept=c_cube, keep_concepts=(36,))``
     turns ``class0 :- large_cylinder, gray_cube`` into ``class0 :- large_cylinder, large_cube``.
+    ``new_concept`` may be a single ``int`` or a tuple/list of sibling concept IDs (e.g. if an SAE
+    split non-gray large cubes across several latents).
 
     Attributes:
         class_id: Target class whose rule is being corrected.
         old_concept: Confounded/narrow SAE concept index to replace (e.g. *gray cube*).
-        new_concept: Broader SAE concept index to generalize to (e.g. *large cube*).
+        new_concept: Broader or sibling SAE concept index(es) to generalize to.
         keep_concepts: Required concepts kept in the rule (ablated in negative counterfactuals to
             prevent shortcut whack-a-mole, and protected from being overwritten during transplant).
     """
 
     class_id: int
     old_concept: int
-    new_concept: int
+    new_concept: int | tuple[int, ...]
     keep_concepts: tuple[int, ...] = ()
+
+    @property
+    def new_concepts(self):
+        return (self.new_concept,) if isinstance(self.new_concept, int) else tuple(self.new_concept)
 
 
 @dataclass
@@ -175,15 +182,18 @@ def _build_cache(model, sae, loader, layer, edit, device, train_enc=None, rings=
     count = 0
     grid = None
     donors = []
-    fallback_donors = []
 
     # LEACE moment accumulators (only for DeleteEdit)
     sum_x = sum_xx = sum_z = sum_xz = None
     n_patches = 0
 
     old_thresh = float(old_thresh_ratio * ref[edit.old_concept]) if isinstance(edit, ReplaceEdit) else 0.0
-    donor_thresh = float(donor_thresh_ratio * ref[edit.new_concept]) if isinstance(edit, ReplaceEdit) else 0.0
-    donor_fallback_thresh = float(0.15 * ref[edit.new_concept]) if isinstance(edit, ReplaceEdit) else 0.0
+    new_cids = edit.new_concepts if isinstance(edit, ReplaceEdit) else ()
+    per_cap = max(8, (max_donors + max(len(new_cids), 1) - 1) // max(len(new_cids), 1))
+    donors_by_c = {c: [] for c in new_cids}
+    fallback_by_c = {c: [] for c in new_cids}
+    donor_thresh = {c: float(donor_thresh_ratio * ref[c]) for c in new_cids}
+    donor_fallback_thresh = {c: float(0.15 * ref[c]) for c in new_cids}
     bad_thresh = (0.30 * ref[bad_cluster]).to(device) if bad_cluster else None
 
     for batch in loader:
@@ -202,35 +212,38 @@ def _build_cache(model, sae, loader, layer, edit, device, train_enc=None, rings=
 
         z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(x), tokens.shape[1], n_latents)
 
-        if isinstance(edit, ReplaceEdit) and len(donors) < max_donors:
+        if isinstance(edit, ReplaceEdit) and any(len(v) < per_cap for v in donors_by_c.values()):
             img_old = z[:, :, edit.old_concept].amax(dim=1)
-            img_new = z[:, :, edit.new_concept].amax(dim=1)
             for b in range(len(x)):
                 if img_old[b].item() >= old_thresh:
                     continue
-                is_strong = img_new[b].item() >= donor_thresh
-                is_fallback = (not is_strong) and (img_new[b].item() >= donor_fallback_thresh)
-                if not is_strong and not is_fallback:
-                    continue
-                thr = donor_thresh if is_strong else donor_fallback_thresh
-                raw_mask = (z[b, :, edit.new_concept] >= thr).view(rows, cols).cpu().numpy()
-                comp = _largest_component(raw_mask)
-                if comp is None:
-                    continue
-                if rings:
-                    comp = ndimage.binary_dilation(comp, structure=np.ones((2 * rings + 1, 2 * rings + 1)))
-                ys, xs = np.nonzero(comp)
-                cy, cx = int(round(ys.mean())), int(round(xs.mean()))
-                flat_idx = torch.from_numpy(ys * cols + xs).to(tokens.device)
-                entry = (
-                    torch.from_numpy(ys - cy).long(),
-                    torch.from_numpy(xs - cx).long(),
-                    tokens[b, flat_idx].detach().half().cpu(),
-                )
-                if is_strong and len(donors) < max_donors:
-                    donors.append(entry)
-                elif is_fallback and len(fallback_donors) < max_donors:
-                    fallback_donors.append(entry)
+                for nc in new_cids:
+                    if len(donors_by_c[nc]) >= per_cap:
+                        continue
+                    peak = z[b, :, nc].amax().item()
+                    is_strong = peak >= donor_thresh[nc]
+                    is_fallback = (not is_strong) and (peak >= donor_fallback_thresh[nc])
+                    if not is_strong and not is_fallback:
+                        continue
+                    thr = donor_thresh[nc] if is_strong else donor_fallback_thresh[nc]
+                    raw_mask = (z[b, :, nc] >= thr).view(rows, cols).cpu().numpy()
+                    comp = _largest_component(raw_mask)
+                    if comp is None:
+                        continue
+                    if rings:
+                        comp = ndimage.binary_dilation(comp, structure=np.ones((2 * rings + 1, 2 * rings + 1)))
+                    ys, xs = np.nonzero(comp)
+                    cy, cx = int(round(ys.mean())), int(round(xs.mean()))
+                    flat_idx = torch.from_numpy(ys * cols + xs).to(tokens.device)
+                    entry = (
+                        torch.from_numpy(ys - cy).long(),
+                        torch.from_numpy(xs - cx).long(),
+                        tokens[b, flat_idx].detach().half().cpu(),
+                    )
+                    if is_strong:
+                        donors_by_c[nc].append(entry)
+                    elif len(fallback_by_c[nc]) < per_cap:
+                        fallback_by_c[nc].append(entry)
 
         if isinstance(edit, DeleteEdit) and edit.erase_mode in ("leace", "both"):
             x_flat = tokens.float().reshape(-1, tokens.shape[-1]).double()
@@ -245,10 +258,15 @@ def _build_cache(model, sae, loader, layer, edit, device, train_enc=None, rings=
             sum_xz = sxz if sum_xz is None else sum_xz + sxz
             n_patches += len(x_flat)
 
-    if isinstance(edit, ReplaceEdit) and len(donors) < 16 and fallback_donors:
-        donors = (donors + fallback_donors)[:max_donors]
-    if isinstance(edit, ReplaceEdit) and not donors:
-        raise ValueError(f"no donor images found with concept {edit.new_concept} on and {edit.old_concept} off")
+    if isinstance(edit, ReplaceEdit):
+        for nc in new_cids:
+            pool = donors_by_c[nc]
+            if len(pool) < min(16, per_cap) and fallback_by_c[nc]:
+                pool = (pool + fallback_by_c[nc])[:per_cap]
+            donors.extend(pool)
+        donors = donors[:max_donors]
+        if not donors:
+            raise ValueError(f"no donor images found with concepts {edit.new_concepts} on and {edit.old_concept} off")
 
     leace = None
     if isinstance(edit, DeleteEdit) and edit.erase_mode in ("leace", "both") and n_patches > 0:
@@ -314,7 +332,7 @@ def align_classifier(model, sae, data, layer, edit, device=None, train_enc=None,
     Returns:
         tuple: ``(aligned_model, history)`` where ``aligned_model`` is in eval mode with frozen params.
     """
-    device = next(model.parameters()).device if device is None else device
+    device = torch.device(next(model.parameters()).device if device is None else device)
     orig = model.to(device).eval().requires_grad_(False)
     aligned = copy.deepcopy(orig).to(device)
     sae = sae.to(device).eval().requires_grad_(False)
@@ -335,7 +353,8 @@ def align_classifier(model, sae, data, layer, edit, device=None, train_enc=None,
     bad_cluster = cache["bad_cluster"]
     leace = tuple(t.to(device) for t in cache["leace"]) if cache["leace"] is not None else None
     if isinstance(edit, ReplaceEdit):
-        print(f"ReplaceEdit class {edit.class_id}: c{edit.old_concept} -> c{edit.new_concept} "
+        targets = ", ".join(f"c{c}" for c in edit.new_concepts)
+        print(f"ReplaceEdit class {edit.class_id}: c{edit.old_concept} -> [{targets}] "
               f"(keep={list(edit.keep_concepts)}, {len(donors)} donors)")
     else:
         print(f"DeleteEdit class {edit.class_id}: c{edit.bad_concept} "

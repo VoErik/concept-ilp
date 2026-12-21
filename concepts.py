@@ -46,6 +46,7 @@ def train_sae_e2e(model, sae, data, layers, cfg, device):
             ``precision``, ``seed``).
         device (torch.device): Device to train on.
     """
+    device = torch.device(device)
     model.eval().requires_grad_(False)
     sae.to(device).train().requires_grad_(True)
     layers = list(layers)
@@ -365,6 +366,88 @@ def find_concept_cluster(out, layer, concept, min_corr=0.6, top=16):
     order = corrs.argsort(descending=True).tolist()
     cluster = [(int(c), float(corrs[c].item())) for c in order if c == concept or corrs[c].item() >= min_corr]
     return cluster[:top]
+
+
+def find_similar_concepts(sae, concept, out=None, layer=None, top=10, max_freq=0.75):
+    """Find nearest sibling concepts in decoder space (``cos(W_dec[c], W_dec[concept])``).
+
+    Unlike `find_broader_concepts`, this does **not** require ``P(c | concept)`` to be high—so it
+    catches feature-absorbed siblings (e.g. non-gray *large cube* latents that fire on class 1/2
+    distractors while ``c23`` absorbs gray cubes in class 0).
+    """
+    w = F.normalize(sae.W_dec.detach().float().cpu(), dim=-1)
+    cos = w @ w[concept]
+    cos[concept] = float("-inf")
+
+    freq = None
+    if out is not None and layer is not None:
+        s = out["strength"][layer].float()
+        freq = (s > 0).float().mean(0)
+        cos = cos.where(freq <= max_freq, torch.full_like(cos, float("-inf")))
+
+    idx = cos.topk(min(top, len(cos) - 1)).indices.tolist()
+    return [
+        {
+            "concept": int(c),
+            "dec_cos": float(cos[c].item()),
+            "freq": float(freq[c].item()) if freq is not None else float("nan"),
+        }
+        for c in idx
+        if cos[c].item() > float("-inf")
+    ]
+
+
+@torch.no_grad()
+def find_patch_overlapping_concepts(model, sae, data, out, layer, concept, split="train",
+                                    n_images=128, top=10, max_freq=0.75, batch_size=32):
+    """Find concepts that fire on the **exact same patches** as ``concept`` (same-object attributes).
+
+    Separates co-located attributes of the same object (e.g. pure *gray*, *large*, *cube* on a gray
+    cube) from concepts on *other* co-occurring objects (like *large cylinder*, which has ~0 patch
+    overlap even though image-level ``P(cyl | gray_cube) = 1``).
+    """
+    model.eval()
+    sae.eval()
+    dev = next(model.parameters()).device
+    s = out["strength"][layer].float()
+    ref = s.where(s > 0, torch.nan).nanquantile(0.99, dim=0).nan_to_num(torch.inf)
+    active_imgs = (s[:, concept] >= 0.3 * ref[concept]).nonzero().flatten()
+    if len(active_imgs) == 0:
+        active_imgs = s[:, concept].topk(min(n_images, len(s))).indices
+    else:
+        perm = torch.randperm(len(active_imgs), generator=torch.Generator().manual_seed(0))[:n_images]
+        active_imgs = active_imgs[perm]
+
+    n_latents = sae.cfg.n_latents
+    overlap_sum = torch.zeros(n_latents, dtype=torch.float64)
+    total_patches = 0
+    for start in range(0, len(active_imgs), batch_size):
+        idx = active_imgs[start:start + batch_size].tolist()
+        x = data.images(split, idx).to(dev)
+        feats = model.run_with_features(x, layers=[layer]).features[layer]
+        tokens, _ = model.spatial_tokens(feats)
+        z = sae.encode(tokens.float().reshape(-1, tokens.shape[-1])).view(len(idx), tokens.shape[1], n_latents)
+        mask = z[:, :, concept] >= 0.3 * float(ref[concept])
+        if mask.any():
+            on_patches = (z[mask] > 0).double().sum(0).cpu()
+            overlap_sum += on_patches
+            total_patches += int(mask.sum().item())
+
+    overlap_rate = (overlap_sum / max(total_patches, 1)).float()
+    freq = (s > 0).float().mean(0)
+    valid = (freq <= max_freq) & (overlap_rate > 0)
+    valid[concept] = False
+    ranked = overlap_rate.where(valid, torch.full_like(overlap_rate, float("-inf")))
+    k = min(top, int(valid.sum().item()))
+    top_idx = ranked.topk(k).indices.tolist() if k > 0 else []
+    return [
+        {
+            "concept": int(c),
+            "patch_overlap": float(overlap_rate[c].item()),
+            "freq": float(freq[c].item()),
+        }
+        for c in top_idx
+    ]
 
 
 @torch.no_grad()
