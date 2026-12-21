@@ -82,7 +82,7 @@ def _otsu_threshold(values, n_bins=64):
 
 
 def border_foreground(tokens, grid, border_frac=0.15, bias=0.0):
-    """Unsupervised foreground mask ``[R]`` bool via border-affinity Otsu thresholding.
+    """Unsupervised foreground mask ``[R]`` bool and border-similarity score ``[R]`` via Otsu thresholding.
 
     Computes each patch's mean cosine similarity to its top-``k`` most similar image-border patches
     (``k = round(border_frac * n_border)``): background regions—even under lighting gradients or
@@ -101,12 +101,12 @@ def border_foreground(tokens, grid, border_frac=0.15, bias=0.0):
     k = max(4, min(len(border_idx), round(border_frac * len(border_idx))))
     bg_score = b_sim.topk(k, dim=1).values.mean(dim=1).cpu().numpy()
     thresh = _otsu_threshold(bg_score) + bias
-    return torch.from_numpy(bg_score <= thresh)
+    return torch.from_numpy(bg_score <= thresh), bg_score, thresh
 
 
 def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None,
-                  max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=0.0,
-                  foreground=None, eps=1e-5):
+                  max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=-0.05,
+                  shadow_ratio=0.65, foreground=None, eps=1e-5):
     """Discover individual object regions in one image via foreground gating + recursive NCut.
 
     1. **Foreground mask**: uses `border_foreground` (border-affinity Otsu thresholding, or a caller-
@@ -116,6 +116,8 @@ def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None
        anisotropy) and recursively applies Normalized Cut (``tau_split``, ``split_ncut``) inside
        each connected foreground blob (largest first), splitting touching objects into individual
        instances while keeping cohesive objects intact.
+    3. **Shadow-halo cleanup**: drops any split region whose mean border-similarity sits closer to
+       the background floor than to solid objects (controlled by ``shadow_ratio``).
 
     Args:
         tokens (torch.Tensor): ``[R, D]`` spatial patch tokens for one image.
@@ -126,7 +128,10 @@ def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None
         max_area (float): Reject final regions covering more than this share of patches.
         max_border (float): Reject final regions covering more than this share of border patches.
         split_ncut (float): Recursively split a foreground blob when its internal ``1 - lambda_1 <= split_ncut``.
-        fg_bias (float): Offset added to Otsu's foreground threshold (negative = tighter foreground).
+        fg_bias (float): Offset added to Otsu's foreground threshold (negative = tighter foreground,
+            sheds cast-shadow halos around objects).
+        shadow_ratio (float | None): Reject split regions whose mean ``bg_score`` exceeds
+            ``min_obj + shadow_ratio * (bg_mean - min_obj)`` (None disables).
         foreground (torch.Tensor, optional): ``[R]`` bool pre-computed foreground mask.
         eps (float): Floor edge weight for disconnected patch pairs.
 
@@ -144,7 +149,10 @@ def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None
     border_total = float(border.sum())
 
     # Stage 1: foreground connected blobs
-    fg = border_foreground(tokens, grid, bias=fg_bias) if foreground is None else foreground.detach().cpu().bool()
+    fg_auto, bg_score, _ = border_foreground(tokens, grid, bias=fg_bias)
+    fg = fg_auto if foreground is None else foreground.detach().cpu().bool()
+    bg_mask = ~fg.numpy()
+    bg_mean = float(bg_score[bg_mask].mean()) if bg_mask.any() else float(bg_score.max())
     fg_idx = np.flatnonzero(fg.numpy())
     fg_blobs = [comp for comp in _connected_components(fg_idx, rows, cols) if len(comp) >= min_patches]
 
@@ -183,13 +191,21 @@ def maskcut_image(tokens, grid, tau_split=0.45, max_regions=10, min_patches=None
         else:
             queue.extend(parts)
 
-    # Filter any surviving background-like regions after splitting
+    # Filter surviving background-like and cast-shadow halo regions after splitting
     kept = [
         comp for comp in final
         if len(comp) >= min_patches
         and len(comp) / float(r) <= max_area
         and float(border[comp].sum()) / border_total <= max_border
     ]
+    if shadow_ratio is not None and len(kept) > 1:
+        reg_scores = [float(bg_score[comp].mean()) for comp in kept]
+        min_obj = min(reg_scores)
+        cutoff = min_obj + shadow_ratio * (bg_mean - min_obj)
+        filtered = [comp for comp, sc in zip(kept, reg_scores) if sc <= cutoff]
+        if filtered:
+            kept = filtered
+
     kept.sort(key=len, reverse=True)
     kept = kept[:max_regions]
     out = torch.full((r,), -1, dtype=torch.long)
@@ -227,7 +243,7 @@ def _pool_region(z_region, mode="top2"):
 @torch.no_grad()
 def extract_regions(model, loader, layer, device, sae=None, region_layer=None, use_sae_recon=False,
                     use_sae_fg=False, pool="top2", tau_split=0.45, max_regions=10, min_patches=None,
-                    max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=0.0):
+                    max_area=0.45, max_border=0.45, split_ncut=0.25, fg_bias=-0.05, shadow_ratio=0.65):
     """Discover unsupervised regions over a split and (optionally) pool SAE concepts per region.
 
     Args:
@@ -242,7 +258,7 @@ def extract_regions(model, loader, layer, device, sae=None, region_layer=None, u
         use_sae_fg (bool): Use `sae_foreground` instead of `border_foreground` for Stage 1.
         pool (str): Per-region concept pooling: ``"top2"`` (mean of top-2 patches, default), ``"max"``,
             or ``"mean"``.
-        tau_split, max_regions, min_patches, max_area, max_border, split_ncut, fg_bias:
+        tau_split, max_regions, min_patches, max_area, max_border, split_ncut, fg_bias, shadow_ratio:
             Passed to `maskcut_image`.
 
     Returns:
@@ -296,7 +312,7 @@ def extract_regions(model, loader, layer, device, sae=None, region_layer=None, u
             reg = maskcut_image(
                 cut_tokens[b], grid, tau_split=tau_split, max_regions=max_regions,
                 min_patches=min_patches, max_area=max_area, max_border=max_border,
-                split_ncut=split_ncut, fg_bias=fg_bias, foreground=fg,
+                split_ncut=split_ncut, fg_bias=fg_bias, shadow_ratio=shadow_ratio, foreground=fg,
             )
             batch_regions.append(reg)
             n_reg = int(reg.max().item()) + 1
@@ -410,15 +426,16 @@ def _region_bag_and_pairs(reg_out, concept_ids, thresholds):
     img_idx = reg_out["image_idx"]
 
     bag = torch.zeros(n_img, m, dtype=torch.float32)
-    bag.index_reduce_(0, img_idx, r_on.float(), reduce="amax", include_self=True)
+    bag.index_add_(0, img_idx, r_on.float())
+    bag = (bag > 0).float()
 
     pairs = []
     for i in range(m):
         for j in range(i + 1, m):
             both = (r_on[:, i] & r_on[:, j]).float()
             p_img = torch.zeros(n_img, dtype=torch.float32)
-            p_img.index_reduce_(0, img_idx, both, reduce="amax", include_self=True)
-            pairs.append(p_img)
+            p_img.index_add_(0, img_idx, both)
+            pairs.append((p_img > 0).float())
     pair_mat = torch.stack(pairs, dim=1) if pairs else torch.zeros(n_img, 0)
     return bag, pair_mat
 
@@ -458,11 +475,11 @@ def binding_ceiling(reg_train, reg_test, concept_ids, threshold=0.0, tree_depth=
     # Also continuous max over regions for reference
     def reg_cont_max(reg_out):
         n_img = len(reg_out["logits"])
-        out = torch.zeros(n_img, len(concept_ids), dtype=torch.float32)
+        out = np.zeros((n_img, len(concept_ids)), dtype=np.float32)
         if len(reg_out["strength"]) > 0:
-            vals = reg_out["strength"][:, concept_ids].float()
-            out.index_reduce_(0, reg_out["image_idx"], vals, reduce="amax", include_self=True)
-        return out
+            vals = reg_out["strength"][:, concept_ids].float().cpu().numpy()
+            np.maximum.at(out, reg_out["image_idx"].cpu().numpy(), vals)
+        return torch.from_numpy(out)
 
     cont_tr, cont_te = reg_cont_max(reg_train), reg_cont_max(reg_test)
 
