@@ -35,7 +35,7 @@ Rules that explain a trained image classifier, learned over the concepts of spar
    image predicted as class k, all of k's relevant concepts, all of them but one, and each other
    class's relevant concepts that are not k's.
 
-Steps 1 and 2 are the stages of `main.py`; `rules.ipynb` runs steps 3 to 6 and shows the relevant
+Steps 1 and 2 are the stages of `main.py`; `notebooks/rules.ipynb` runs steps 3 to 6 and shows the relevant
 concepts and those in the rules where they are on in the images (`viz.py`).
 
 ```bash
@@ -101,6 +101,7 @@ SWI-Prolog 9.1.12 or newer on the system (`swipl --version`; Ubuntu: `ppa:swi-pr
 - `regions.py`: domain-agnostic Feature-SLIC + semantic RAG merge + attribution-filtered region discovery, per-region concept pooling, faithfulness and binding ceiling
 - `align.py`: Phase 3 semantic-rule alignment (DNF `RuleEdit`, unsupervised pixel-space region counterfactuals via `regions.py` + `removal.py`, confidence-weighted semantic rule loss, frozen-upstream downstream training, visual counterfactual preview)
 - `diagnose.py`: Phase 1 diagnostic funnel (hard SAE replacement, token role, probe ceilings, MI thresholds, multi-class rule evaluation)
-- `rules.ipynb`: steps 3 to 6 and diagnostics for a concept run
-- `regions.ipynb`: unsupervised region discovery, visual check, faithfulness and binding ceiling
-- `align.ipynb`: Phase 2 concept inspection, counterfactual preview, Phase 3 semantic-rule alignment, and closed-loop Phase 1 re-verification
+- `notebooks/rules.ipynb`: steps 3 to 6 and diagnostics for a concept run
+- `notebooks/regions.ipynb`: unsupervised region discovery, visual check, faithfulness and binding ceiling
+- `notebooks/align.ipynb`: Phase 2 concept inspection, counterfactual preview, Phase 3 semantic-rule alignment, and closed-loop Phase 1 re-verification
+- `HANDOFF.md`: current verified benchmarks, lessons learned, and prioritized next steps
