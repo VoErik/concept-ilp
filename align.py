@@ -21,6 +21,7 @@ from toolbox.torch import (
     create_optimizer,
     create_scheduler,
     grad_scaler,
+    save_weights,
 )
 
 from concepts import find_concept_cluster
@@ -879,7 +880,7 @@ def align_classifier(model, sae, data, layer, edit, bank=None, device=None, trai
     if out_dir is not None:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        aligned.save(out_dir / "classifier.safetensors")
+        save_weights(aligned.model, out_dir / "classifier.safetensors")
         if classifier_cfg is not None:
             save_yaml(classifier_cfg, out_dir / "config.yaml")
     return aligned, history
